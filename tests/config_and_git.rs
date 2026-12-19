@@ -798,3 +798,100 @@ fn test_git_repo_orphan_branch_falls_back_to_empty_tree() {
     let changed = repo.changed_files_since(None, "main").unwrap();
     assert_eq!(changed, vec!["orphan.txt"]);
 }
+
+#[test]
+fn test_shield_config_rejects_invalid_base_branch() {
+    for bad in ["", "   ", "-u", "--output=evil", " -flag", "main\0x"] {
+        let raw = format!(
+            "schema_version = 1\nharnesses = [\"claude\"]\n\n[verify]\nbase_branch = {bad:?}\n"
+        );
+        assert!(
+            ShieldConfig::from_toml(&raw).is_err(),
+            "expected verify.base_branch {bad:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_governance_config_rejects_invalid_doc_paths() {
+    for bad in [
+        "",
+        "   ",
+        "/etc/passwd",
+        "..",
+        "../outside.md",
+        "docs/../secret.md",
+        "docs\\..\\secret.md",
+        "docs/a\0b.md",
+    ] {
+        let raw = format!(
+            r#"
+schema_version = 1
+
+[[tiers]]
+name = "code"
+patterns = ["src/**"]
+docs = [{bad:?}]
+"#
+        );
+        assert!(
+            GovernanceConfig::from_toml(&raw).is_err(),
+            "expected doc path {bad:?} to be rejected"
+        );
+    }
+
+    let valid = r#"
+schema_version = 1
+
+[[tiers]]
+name = "code"
+patterns = ["src/**"]
+docs = ["AGENTS.md", "docs/foo..bar.md"]
+"#;
+    assert!(GovernanceConfig::from_toml(valid).is_ok());
+}
+
+#[test]
+fn test_git_repo_rejects_option_injection_and_invalid_refs() {
+    let scratch = scratch_tempdir();
+    let repo_dir = scratch.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    let repo = GitRepo::discover(&repo_dir).unwrap();
+
+    let bad_refs = ["", "   ", "-u", "--output=evil", " -flag", "main\0x"];
+    for bad in bad_refs {
+        assert!(
+            repo.changed_files_since(Some(bad), "main").is_err(),
+            "unborn changed_files_since(Some({bad:?})) should fail"
+        );
+        assert!(
+            repo.changed_files_since(None, bad).is_err(),
+            "unborn changed_files_since(None, {bad:?}) should fail"
+        );
+        assert!(
+            repo.commits_ahead(bad).is_err(),
+            "unborn commits_ahead({bad:?}) should fail"
+        );
+    }
+
+    std::fs::write(repo_dir.join("a.txt"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "a.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    for bad in bad_refs {
+        assert!(
+            repo.changed_files_since(Some(bad), "main").is_err(),
+            "changed_files_since(Some({bad:?})) should fail"
+        );
+        assert!(
+            repo.changed_files_since(None, bad).is_err(),
+            "changed_files_since(None, {bad:?}) should fail"
+        );
+        assert!(
+            repo.commits_ahead(bad).is_err(),
+            "commits_ahead({bad:?}) should fail"
+        );
+    }
+}

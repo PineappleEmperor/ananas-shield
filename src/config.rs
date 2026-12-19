@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -86,10 +86,14 @@ impl ShieldConfig {
             )?;
         }
 
-        if self.verify.base_branch.trim().is_empty() {
-            return Err(ShieldError::Config(
-                "verify.base_branch must not be empty".to_owned(),
-            ));
+        let base_branch = &self.verify.base_branch;
+        if base_branch.trim().is_empty()
+            || base_branch.trim_start().starts_with('-')
+            || base_branch.contains('\0')
+        {
+            return Err(ShieldError::Config(format!(
+                "verify.base_branch {base_branch:?} must not be empty, start with '-', or contain NUL"
+            )));
         }
 
         for pattern in &self.verify.prose_paths {
@@ -371,6 +375,9 @@ impl GovernanceConfig {
                     raw_tier.name
                 )));
             }
+            for doc in &raw_tier.docs {
+                validate_doc_path(&format!("tier {:?}", raw_tier.name), doc)?;
+            }
             let mut builder = GlobSetBuilder::new();
             for pattern in &raw_tier.patterns {
                 let glob = validate_glob(&format!("tier {:?}", raw_tier.name), pattern)?;
@@ -458,6 +465,34 @@ fn validate_source_xor_content(
         ))),
         _ => Ok(()),
     }
+}
+
+fn validate_doc_path(label: &str, doc: &str) -> Result<()> {
+    if doc.trim().is_empty() {
+        return Err(ShieldError::Config(format!(
+            "{label}: doc path must not be empty"
+        )));
+    }
+    if doc.contains('\0') {
+        return Err(ShieldError::Config(format!(
+            "{label}: doc path {doc:?} must not contain NUL bytes"
+        )));
+    }
+    if Path::new(doc).is_absolute() || doc.starts_with('/') {
+        return Err(ShieldError::Config(format!(
+            "{label}: doc path {doc:?} must be relative to the repository root"
+        )));
+    }
+    if doc.split(['/', '\\']).any(|seg| seg == "..")
+        || Path::new(doc)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ShieldError::Config(format!(
+            "{label}: doc path {doc:?} must not contain '..' traversal components"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_glob(label: &str, pattern: &str) -> Result<Glob> {

@@ -453,6 +453,47 @@ fn test_unreadable_governing_doc_fails_open() {
 }
 
 #[test]
+fn test_symlinked_governing_doc_escaping_repo_fails_closed() {
+    let (_scratch, repo, outside) = setup_repo();
+    let rules_path = repo.join("docs/rules.md");
+    std::fs::remove_file(&rules_path).unwrap();
+    symlink(outside.join("secret.txt"), &rules_path).unwrap();
+
+    let gate = gate_with_id(&repo, "0011223344556677", "e5ca", 3600);
+
+    let docs_err = gate.get_docs("code", Some(7200)).unwrap_err().to_string();
+    assert!(docs_err.contains("escapes repository"), "err: {docs_err}");
+    assert!(!docs_err.contains("outside secret"));
+
+    let file_err = gate
+        .get_file("src/a.txt", None, Some(7200))
+        .unwrap_err()
+        .to_string();
+    assert!(file_err.contains("escapes repository"), "err: {file_err}");
+
+    let patch_err = gate
+        .patch_file("src/a.txt", "line2", "PWNED", None, Some(7200))
+        .unwrap_err()
+        .to_string();
+    assert!(patch_err.contains("escapes repository"), "err: {patch_err}");
+    assert!(
+        !std::fs::read_to_string(repo.join("src/a.txt"))
+            .unwrap()
+            .contains("PWNED")
+    );
+
+    // Dangling symlink pointing outside the repo must also fail closed.
+    std::fs::remove_file(&rules_path).unwrap();
+    symlink(outside.join("missing.md"), &rules_path).unwrap();
+    assert!(gate.get_docs("code", Some(7200)).is_err());
+    assert!(gate.get_file("src/a.txt", None, Some(7200)).is_err());
+    assert!(
+        gate.patch_file("src/a.txt", "line2", "PWNED", None, Some(7200))
+            .is_err()
+    );
+}
+
+#[test]
 fn test_safe_relpath_blocks_traversal_symlinks_and_dangling_symlinks() {
     let (_scratch, repo, outside) = setup_repo();
     let gate = gate_with_id(&repo, "0011223344556677", "d00d", 3600);

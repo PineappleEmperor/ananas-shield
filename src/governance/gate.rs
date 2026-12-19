@@ -29,6 +29,7 @@ const IGNORED_DIRS: &[&str] = &[
 ];
 
 type HmacSha256 = Hmac<Sha256>;
+type DocEntries<'a> = Vec<(&'a str, Vec<u8>)>;
 
 enum OwnedComponent {
     RootDir,
@@ -107,7 +108,7 @@ impl GovernanceGate {
             )));
         };
 
-        let Some(docs) = self.read_docs(tier_cfg) else {
+        let Some(docs) = self.read_docs(tier_cfg)? else {
             return Ok(format!(
                 "A governing doc for '{tier}' is unreadable, so no key can be issued and the gate is OPEN for this tier. Fix the doc to restore it."
             ));
@@ -142,7 +143,7 @@ impl GovernanceGate {
             )));
         };
 
-        let docs_sha = self.docs_hash(tier);
+        let docs_sha = self.docs_hash(tier)?;
         if let Some(ref sha) = docs_sha {
             let valid_receipts = self.valid_receipt_keys_with_hash(tier, sha, now)?;
             if !key_matches_any(receipt_key, &valid_receipts) {
@@ -196,7 +197,7 @@ impl GovernanceGate {
         }
 
         let before = self.read_target_utf8(&rel)?;
-        let docs_sha = self.docs_hash(tier);
+        let docs_sha = self.docs_hash(tier)?;
 
         if let Some(ref sha) = docs_sha {
             let before_sha = sha256_hex(before.as_bytes());
@@ -310,17 +311,20 @@ impl GovernanceGate {
         Ok(found)
     }
 
-    fn read_docs<'a>(&self, tier: &'a TierConfig) -> Option<Vec<(&'a str, Vec<u8>)>> {
+    fn read_docs<'a>(&self, tier: &'a TierConfig) -> Result<Option<DocEntries<'a>>> {
         let mut docs = Vec::with_capacity(tier.docs.len());
         for doc in &tier.docs {
-            let bytes = std::fs::read(self.repo.join(doc)).ok()?;
+            let rel = self.safe_relpath(doc)?;
+            let Ok(bytes) = std::fs::read(self.repo.join(&rel)) else {
+                return Ok(None);
+            };
             docs.push((doc.as_str(), bytes));
         }
-        Some(docs)
+        Ok(Some(docs))
     }
 
-    fn docs_hash(&self, tier: &TierConfig) -> Option<String> {
-        self.read_docs(tier).map(|docs| hash_docs(&docs))
+    fn docs_hash(&self, tier: &TierConfig) -> Result<Option<String>> {
+        Ok(self.read_docs(tier)?.map(|docs| hash_docs(&docs)))
     }
 
     fn read_target_utf8(&self, rel: &str) -> Result<String> {

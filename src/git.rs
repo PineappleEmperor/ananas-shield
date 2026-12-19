@@ -75,11 +75,12 @@ impl GitRepo {
         base_ref: Option<&str>,
         default_base: &str,
     ) -> Result<Vec<String>> {
+        let candidate = base_ref.unwrap_or(default_base);
+        validate_git_ref(candidate)?;
         if self.head_tree()?.is_none() {
             return Ok(Vec::new());
         }
 
-        let candidate = base_ref.unwrap_or(default_base);
         if let Some(resolved) = self.resolve_base_commit(candidate)?
             && self.has_merge_base(&resolved)?
         {
@@ -101,6 +102,7 @@ impl GitRepo {
     }
 
     pub fn commits_ahead(&self, default_base: &str) -> Result<usize> {
+        validate_git_ref(default_base)?;
         if self.head_tree()?.is_none() {
             return Ok(0);
         }
@@ -118,6 +120,7 @@ impl GitRepo {
     }
 
     fn resolve_base_commit(&self, base: &str) -> Result<Option<String>> {
+        validate_git_ref(base)?;
         if self.commit_exists(base)? {
             return Ok(Some(base.to_owned()));
         }
@@ -131,6 +134,7 @@ impl GitRepo {
     }
 
     fn has_merge_base(&self, rev: &str) -> Result<bool> {
+        validate_git_ref(rev)?;
         let args = ["merge-base", rev, "HEAD"];
         let out = run_git_output(&self.toplevel, &args)?;
         if out.status.success() {
@@ -143,6 +147,7 @@ impl GitRepo {
     }
 
     fn commit_exists(&self, rev: &str) -> Result<bool> {
+        validate_git_ref(rev)?;
         let spec = format!("{rev}^{{commit}}");
         let args = ["rev-parse", "--verify", "--quiet", spec.as_str()];
         let out = run_git_output(&self.toplevel, &args)?;
@@ -379,6 +384,13 @@ fn prune_old_entries(dir: &Path, keep_path: &Path, max_entries: usize) -> Result
             Err(err) if err.kind() == ErrorKind::NotFound => remaining -= 1,
             Err(err) => return Err(err.into()),
         }
+    }
+    Ok(())
+}
+
+fn validate_git_ref(rev: &str) -> Result<()> {
+    if rev.trim().is_empty() || rev.trim_start().starts_with('-') || rev.contains('\0') {
+        return Err(ShieldError::InvalidArg(format!("invalid git ref {rev:?}")));
     }
     Ok(())
 }

@@ -330,7 +330,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                 flush_word(&mut tokens, &mut current, &mut in_word);
                 i += 1;
             }
-            '\n' | ';' | '(' | ')' => {
+            '\n' | ';' | '(' | ')' | '`' => {
                 flush_word(&mut tokens, &mut current, &mut in_word);
                 tokens.push(Token::Sep);
                 i += 1;
@@ -393,7 +393,7 @@ fn fallback_tokenize(input: &str) -> Vec<Token> {
                 flush_word(&mut tokens, &mut current, &mut in_word);
                 i += 1;
             }
-            '\n' | ';' | '(' | ')' => {
+            '\n' | ';' | '(' | ')' | '`' => {
                 flush_word(&mut tokens, &mut current, &mut in_word);
                 tokens.push(Token::Sep);
                 i += 1;

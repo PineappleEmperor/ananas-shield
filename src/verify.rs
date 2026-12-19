@@ -176,31 +176,42 @@ fn normalize_verdict(raw: &str) -> Result<String> {
 }
 
 fn parse_verdict_file(text: &str, expected_tree_sha: &str) -> Result<String> {
-    let verdict_re = Regex::new(r"(?im)^VERDICT:\s*(pass|fail)\s*$").map_err(|err| {
+    let verdict_re = Regex::new(r"(?im)^VERDICT:[ \t]*(pass|fail)[ \t]*\r?$").map_err(|err| {
         ShieldError::InvalidArg(format!("failed to compile verdict regex: {err}"))
     })?;
-    let tree_re = Regex::new(r"(?im)^TREE_SHA:\s*([0-9a-f]{40})\s*$").map_err(|err| {
+    let tree_re = Regex::new(r"(?im)^TREE_SHA:[ \t]*([0-9a-f]{40})[ \t]*\r?$").map_err(|err| {
         ShieldError::InvalidArg(format!("failed to compile tree_sha regex: {err}"))
     })?;
 
-    if let Some(caps) = tree_re.captures(text)
-        && let Some(matched) = caps.get(1)
-    {
-        let file_sha = matched.as_str().to_ascii_lowercase();
-        if file_sha != expected_tree_sha {
-            return Err(ShieldError::InvalidArg(format!(
-                "verdict file TREE_SHA mismatch: expected {expected_tree_sha}, got {file_sha}"
-            )));
+    let mut seen_tree_sha = false;
+    for caps in tree_re.captures_iter(text) {
+        if seen_tree_sha {
+            return Err(ShieldError::InvalidArg(
+                "verdict file must not contain duplicate TREE_SHA lines".to_owned(),
+            ));
+        }
+        seen_tree_sha = true;
+        if let Some(matched) = caps.get(1) {
+            let file_sha = matched.as_str().to_ascii_lowercase();
+            if file_sha != expected_tree_sha {
+                return Err(ShieldError::InvalidArg(format!(
+                    "verdict file TREE_SHA mismatch: expected {expected_tree_sha}, got {file_sha}"
+                )));
+            }
         }
     }
 
-    verdict_re
-        .captures(text)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_ascii_lowercase())
-        .ok_or_else(|| {
-            ShieldError::InvalidArg(
-                "verdict file must contain a 'VERDICT: pass|fail' line".to_owned(),
-            )
-        })
+    let mut verdict: Option<String> = None;
+    for caps in verdict_re.captures_iter(text) {
+        if verdict.is_some() {
+            return Err(ShieldError::InvalidArg(
+                "verdict file must not contain duplicate VERDICT lines".to_owned(),
+            ));
+        }
+        verdict = caps.get(1).map(|m| m.as_str().to_ascii_lowercase());
+    }
+
+    verdict.ok_or_else(|| {
+        ShieldError::InvalidArg("verdict file must contain a 'VERDICT: pass|fail' line".to_owned())
+    })
 }

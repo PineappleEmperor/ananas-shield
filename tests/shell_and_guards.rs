@@ -1291,3 +1291,74 @@ fn test_malformed_json_fails_open_and_override_works() {
         json!({"decision": "allow"})
     );
 }
+
+#[test]
+fn test_backtick_command_substitution_blocked_by_guards() {
+    let (_scratch, repo_dir) = init_repo(default_shield_toml(), None);
+    let agents_dir = repo_dir.join(".agents");
+
+    assert_eq!(
+        git_invocations("echo `git stash`"),
+        vec![GitInvocation {
+            subcommand: "stash".to_owned(),
+            args: vec![],
+        }]
+    );
+
+    let stash_out = handle_hook_str(
+        HookGuard::NoStash,
+        None,
+        &claude_bash("echo `git stash`", &repo_dir),
+        &agents_dir,
+    );
+    assert_eq!(
+        parse_json(&stash_out)["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let noverify_out = handle_hook_str(
+        HookGuard::NoNoverify,
+        None,
+        &claude_bash("echo `git commit --no-verify`", &repo_dir),
+        &agents_dir,
+    );
+    assert_eq!(
+        parse_json(&noverify_out)["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let push_out = handle_hook_str(
+        HookGuard::VerifyGate,
+        None,
+        &claude_bash("echo `git push`", &repo_dir),
+        &agents_dir,
+    );
+    assert_eq!(
+        parse_json(&push_out)["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    // Unclosed quote falls back to fallback_tokenize, which also splits on backticks.
+    let fallback_out = handle_hook_str(
+        HookGuard::NoStash,
+        None,
+        &claude_bash("echo \"`git stash`", &repo_dir),
+        &agents_dir,
+    );
+    assert_eq!(
+        parse_json(&fallback_out)["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    // Single-quoted backticks are literal text and stay allowed.
+    let single_quoted = handle_hook_str(
+        HookGuard::NoStash,
+        None,
+        &claude_bash("echo '`git stash`'", &repo_dir),
+        &agents_dir,
+    );
+    assert!(
+        single_quoted.is_empty(),
+        "expected allow for single-quoted backticks, got {single_quoted:?}"
+    );
+}

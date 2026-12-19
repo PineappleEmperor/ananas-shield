@@ -299,6 +299,61 @@ harnesses = ["claude"]
 }
 
 #[test]
+fn test_review_stamp_rejects_multiline_and_duplicate_verdict_fields() {
+    let shield_toml = r#"
+schema_version = 1
+harnesses = ["claude"]
+"#;
+    let (scratch, repo_dir) = init_repo_with_shield(shield_toml);
+    let repo = GitRepo::discover(&repo_dir).unwrap();
+    let head_tree = repo.head_tree().unwrap().unwrap();
+    let other_sha = "0000000000000000000000000000000000000000";
+
+    let invalid_cases = [
+        ("newline-after-colon", "VERDICT:\npass\n".to_owned()),
+        (
+            "conflicting-verdicts",
+            "VERDICT: pass\nVERDICT: fail\n".to_owned(),
+        ),
+        (
+            "duplicate-verdicts",
+            "VERDICT: pass\nVERDICT: pass\n".to_owned(),
+        ),
+        (
+            "duplicate-tree-sha",
+            format!("VERDICT: pass\nTREE_SHA: {head_tree}\nTREE_SHA: {head_tree}\n"),
+        ),
+        (
+            "conflicting-tree-sha-valid-first",
+            format!("VERDICT: pass\nTREE_SHA: {head_tree}\nTREE_SHA: {other_sha}\n"),
+        ),
+        (
+            "conflicting-tree-sha-invalid-first",
+            format!("VERDICT: pass\nTREE_SHA: {other_sha}\nTREE_SHA: {head_tree}\n"),
+        ),
+    ];
+
+    for (name, body) in invalid_cases {
+        let path = scratch.path().join(format!("verdict-{name}.txt"));
+        write_file(&path, &body);
+        let err = run_review_stamp(&repo_dir, None, Some(&path), "humanizer").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid argument"),
+            "case {name}: expected InvalidArg error, got: {err}"
+        );
+    }
+
+    let crlf_path = scratch.path().join("verdict-crlf.txt");
+    write_file(
+        &crlf_path,
+        &format!("VERDICT: pass\r\nTREE_SHA: {head_tree}\r\n"),
+    );
+    let crlf_stamp = run_review_stamp(&repo_dir, None, Some(&crlf_path), "humanizer").unwrap();
+    assert_eq!(crlf_stamp.verdict, "pass");
+    assert_eq!(crlf_stamp.tree_sha, head_tree);
+}
+
+#[test]
 fn test_verify_and_review_stamp_fallback_on_unwritable_git_state() {
     let shield_toml = r#"
 schema_version = 1
