@@ -80,6 +80,8 @@ fn extract_git_invocation(rest: &[Token]) -> Option<GitInvocation> {
 fn strip_heredocs(command: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(command.len());
     let mut pending_tags: VecDeque<String> = VecDeque::new();
+    let mut in_single = false;
+    let mut in_double = false;
     let mut first_line = true;
 
     for line in command.split('\n') {
@@ -99,8 +101,6 @@ fn strip_heredocs(command: &str) -> String {
 
         let bytes = line.as_bytes();
         let mut i = 0;
-        let mut in_single = false;
-        let mut in_double = false;
         let mut escaped = false;
         let mut word_start = true;
 
@@ -110,6 +110,7 @@ fn strip_heredocs(command: &str) -> String {
                 out.push(b);
                 if b == b'\'' {
                     in_single = false;
+                    word_start = false;
                 }
                 i += 1;
                 continue;
@@ -122,6 +123,7 @@ fn strip_heredocs(command: &str) -> String {
                     escaped = true;
                 } else if b == b'"' {
                     in_double = false;
+                    word_start = false;
                 }
                 i += 1;
                 continue;

@@ -43,8 +43,10 @@ fn eval_no_stash(input: &HookInput) -> GuardOutcome {
         if inv.subcommand != "stash" {
             continue;
         }
-        let action = first_stash_action(&inv.args);
-        if !matches!(action, Some("list" | "drop" | "show")) {
+        if !matches!(
+            inv.args.first().map(String::as_str),
+            Some("list" | "drop" | "show")
+        ) {
             return GuardOutcome::Deny(
                 "git stash is blocked because read-only and governed paths half-apply on stash/pop; use `git show HEAD:<path>`, `git diff`, and `git stash drop` instead."
                     .to_owned(),
@@ -53,39 +55,6 @@ fn eval_no_stash(input: &HookInput) -> GuardOutcome {
     }
 
     GuardOutcome::Allow
-}
-
-fn first_stash_action(args: &[String]) -> Option<&str> {
-    let mut idx = 0;
-    while let Some(arg) = args.get(idx) {
-        if arg == "--" {
-            return None;
-        }
-        if matches!(arg.as_str(), "-m" | "--message" | "--pathspec-from-file") {
-            idx += 2;
-            continue;
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let mut chars = arg[1..].chars();
-            let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
-                if ch == 'm' {
-                    if chars.as_str().is_empty() {
-                        consumes_next = true;
-                    }
-                    break;
-                }
-            }
-            idx += if consumes_next { 2 } else { 1 };
-            continue;
-        }
-        if arg.starts_with('-') {
-            idx += 1;
-            continue;
-        }
-        return Some(arg.as_str());
-    }
-    None
 }
 
 fn eval_no_noverify(input: &HookInput) -> GuardOutcome {
@@ -123,12 +92,12 @@ fn commit_bypasses_verify(args: &[String]) -> bool {
         if arg == "--no-verify" {
             return true;
         }
-        if arg.starts_with("--") && arg.contains('=') {
-            idx += 1;
-            continue;
-        }
         if COMMIT_VALUE_LONG_FLAGS.contains(&arg.as_str()) {
             idx += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            idx += 1;
             continue;
         }
         if arg.starts_with('-') && arg.len() > 1 {
