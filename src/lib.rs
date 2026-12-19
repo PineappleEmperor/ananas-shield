@@ -2,6 +2,8 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod git;
+pub mod hook;
+pub mod shell;
 pub mod sync;
 pub mod verify;
 
@@ -29,7 +31,7 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Hook { .. } => Err(ShieldError::NotImplemented("hook".to_owned())),
+        Command::Hook { guard, harness } => hook::run_hook(guard, harness),
         Command::Verify {
             base,
             allow_dirty,
