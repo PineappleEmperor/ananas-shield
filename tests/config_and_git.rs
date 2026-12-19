@@ -378,3 +378,55 @@ fn test_cli_parses_all_subcommands_and_guard_names() {
     let mcp = Cli::try_parse_from(["ananas-shield", "governance-mcp"]).unwrap();
     assert!(matches!(mcp.command, Command::GovernanceMcp { .. }));
 }
+
+#[test]
+fn test_governance_config_literal_separator() {
+    let raw = r#"
+schema_version = 1
+
+[[tiers]]
+name = "docs-top"
+patterns = ["docs/*.md"]
+docs = ["AGENTS.md"]
+
+[[tiers]]
+name = "generated"
+patterns = ["docs/generated/**"]
+docs = ["README.md"]
+read_only = true
+
+[[tiers]]
+name = "root-md"
+patterns = ["*.md"]
+docs = ["README.md"]
+
+[[tiers]]
+name = "nested-md"
+patterns = ["**/*.md"]
+docs = ["README.md"]
+"#;
+    let cfg = GovernanceConfig::from_toml(raw).unwrap();
+
+    let docs_index = cfg.resolve_tier("docs/index.md").unwrap();
+    assert_eq!(docs_index.name, "docs-top");
+
+    let generated = cfg.resolve_tier("docs/generated/out.md").unwrap();
+    assert_eq!(generated.name, "generated");
+    assert!(generated.read_only);
+
+    let root_md_tier = cfg
+        .tiers
+        .iter()
+        .find(|tier| tier.name == "root-md")
+        .unwrap();
+    assert!(root_md_tier.matches("README.md"));
+    assert!(!root_md_tier.matches("docs/README.md"));
+
+    let nested_md_tier = cfg
+        .tiers
+        .iter()
+        .find(|tier| tier.name == "nested-md")
+        .unwrap();
+    assert!(nested_md_tier.matches("README.md"));
+    assert!(nested_md_tier.matches("docs/README.md"));
+}

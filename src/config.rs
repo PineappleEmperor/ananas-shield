@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ShieldError};
@@ -466,6 +466,8 @@ fn validate_glob(label: &str, pattern: &str) -> Result<Glob> {
             "{label}: glob pattern must not be empty"
         )));
     }
-    Glob::new(pattern)
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
         .map_err(|err| ShieldError::Config(format!("{label}: invalid glob {pattern:?}: {err}")))
 }
