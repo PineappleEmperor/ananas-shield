@@ -80,17 +80,16 @@ impl GitRepo {
         }
 
         let candidate = base_ref.unwrap_or(default_base);
-        if let Some(resolved) = self.resolve_base_commit(candidate)? {
+        if let Some(resolved) = self.resolve_base_commit(candidate)?
+            && self.has_merge_base(&resolved)?
+        {
             let range = format!("{resolved}...HEAD");
             let args = ["diff", "--name-only", "-z", range.as_str()];
             let out = run_git_output(&self.toplevel, &args)?;
-            if out.status.success() {
-                return parse_nul_paths(out.stdout);
-            }
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.contains("no merge base") {
+            if !out.status.success() {
                 return Err(git_failure(&args, &out));
             }
+            return parse_nul_paths(out.stdout);
         }
 
         let args = ["diff", "--name-only", "-z", EMPTY_TREE_SHA, "HEAD"];
@@ -129,6 +128,18 @@ impl GitRepo {
             }
         }
         Ok(None)
+    }
+
+    fn has_merge_base(&self, rev: &str) -> Result<bool> {
+        let args = ["merge-base", rev, "HEAD"];
+        let out = run_git_output(&self.toplevel, &args)?;
+        if out.status.success() {
+            return Ok(true);
+        }
+        if out.status.code() == Some(1) {
+            return Ok(false);
+        }
+        Err(git_failure(&args, &out))
     }
 
     fn commit_exists(&self, rev: &str) -> Result<bool> {
@@ -405,7 +416,12 @@ fn random_nonce_hex() -> Result<String> {
 }
 
 fn run_git_output(cwd: &Path, args: &[&str]) -> Result<Output> {
-    let out = Command::new("git").arg("-C").arg(cwd).args(args).output()?;
+    let out = Command::new("git")
+        .env("LC_MESSAGES", "C")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()?;
     Ok(out)
 }
 

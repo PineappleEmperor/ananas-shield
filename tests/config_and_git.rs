@@ -776,3 +776,25 @@ fn test_state_store_rejects_invalid_tree_sha() {
         );
     }
 }
+
+#[test]
+fn test_git_repo_orphan_branch_falls_back_to_empty_tree() {
+    let scratch = scratch_tempdir();
+    let repo_dir = scratch.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("main.txt"), "main\n").unwrap();
+    run_git(&repo_dir, &["add", "main.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "main init"]);
+
+    run_git(&repo_dir, &["checkout", "--orphan", "orphan"]);
+    run_git(&repo_dir, &["rm", "-rf", "."]);
+    std::fs::write(repo_dir.join("orphan.txt"), "orphan\n").unwrap();
+    run_git(&repo_dir, &["add", "orphan.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "orphan init"]);
+
+    let repo = GitRepo::discover(&repo_dir).unwrap();
+    let changed = repo.changed_files_since(None, "main").unwrap();
+    assert_eq!(changed, vec!["orphan.txt"]);
+}
