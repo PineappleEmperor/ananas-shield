@@ -1,8 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::path::Path;
+use std::process::Command as ProcessCommand;
+use std::time::{Duration, SystemTime};
+
 use ananas_shield::cli::{Cli, Command, HarnessArg, HookGuard};
 use ananas_shield::config::{GovernanceConfig, Harness, ShieldConfig};
+use ananas_shield::git::{GitRepo, StampKind, StateStore};
 use clap::Parser;
+use serde::{Deserialize, Serialize};
 
 #[test]
 fn test_shield_config_defaults() {
@@ -429,4 +435,344 @@ docs = ["README.md"]
         .unwrap();
     assert!(nested_md_tier.matches("README.md"));
     assert!(nested_md_tier.matches("docs/README.md"));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TestStamp {
+    tree_sha: String,
+    ok: bool,
+}
+
+fn scratch_tempdir() -> tempfile::TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::TempDir::new_in(base).unwrap()
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = ProcessCommand::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[test]
+fn test_git_repo_discover_and_queries() {
+    let scratch = scratch_tempdir();
+    let repo_dir = scratch.path().join("repo");
+    let nested_dir = repo_dir.join("sub/dir");
+    let wt_dir = scratch.path().join("worktree");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "-b", "main"]);
+
+    let repo = GitRepo::discover(&nested_dir).unwrap();
+    let expected_toplevel = std::fs::canonicalize(&repo_dir).unwrap();
+    let expected_common = std::fs::canonicalize(repo_dir.join(".git")).unwrap();
+    assert_eq!(repo.toplevel, expected_toplevel);
+    assert_eq!(repo.common_dir, expected_common);
+
+    assert_eq!(repo.head_tree().unwrap(), None);
+    assert!(repo.head_sha().is_err());
+    assert!(!repo.is_dirty_tracked().unwrap());
+    assert_eq!(repo.commits_ahead("main").unwrap(), 0);
+    assert_eq!(
+        repo.changed_files_since(None, "main").unwrap(),
+        Vec::<String>::new()
+    );
+
+    std::fs::write(repo_dir.join("untracked.txt"), "temp\n").unwrap();
+    assert!(!repo.is_dirty_tracked().unwrap());
+
+    std::fs::write(repo_dir.join("a.txt"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "a.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let first_tree = repo.head_tree().unwrap().unwrap();
+    assert!(is_hex_sha(&first_tree));
+    let first_sha = repo.head_sha().unwrap();
+    assert!(is_hex_sha(&first_sha));
+
+    assert!(!repo.is_dirty_tracked().unwrap());
+    std::fs::write(repo_dir.join("a.txt"), "modified\n").unwrap();
+    assert!(repo.is_dirty_tracked().unwrap());
+    std::fs::write(repo_dir.join("a.txt"), "initial\n").unwrap();
+    assert!(!repo.is_dirty_tracked().unwrap());
+
+    // Fall back to empty tree when base ref does not exist.
+    let changed_init = repo
+        .changed_files_since(Some("nonexistent-base"), "main")
+        .unwrap();
+    assert_eq!(changed_init, vec!["a.txt"]);
+    assert_eq!(repo.commits_ahead("nonexistent-base").unwrap(), 1);
+
+    // Feature branch ahead of main.
+    run_git(&repo_dir, &["checkout", "-b", "feat"]);
+    std::fs::write(repo_dir.join("b.txt"), "feature\n").unwrap();
+    run_git(&repo_dir, &["add", "b.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "add b"]);
+
+    std::fs::write(repo_dir.join("c.txt"), "feature 2\n").unwrap();
+    run_git(&repo_dir, &["add", "c.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "add c"]);
+
+    let mut changed_feat = repo.changed_files_since(None, "main").unwrap();
+    changed_feat.sort();
+    assert_eq!(changed_feat, vec!["b.txt", "c.txt"]);
+    assert_eq!(repo.commits_ahead("main").unwrap(), 2);
+
+    // Worktree shares common_dir with main repo.
+    run_git(
+        &repo_dir,
+        &["worktree", "add", "-b", "wt", wt_dir.to_str().unwrap()],
+    );
+    let wt_repo = GitRepo::discover(&wt_dir).unwrap();
+    assert_eq!(wt_repo.toplevel, std::fs::canonicalize(&wt_dir).unwrap());
+    assert_eq!(wt_repo.common_dir, repo.common_dir);
+
+    // Fall back to origin/main when local main is absent.
+    let main_sha = run_git(&repo_dir, &["rev-parse", "main"]);
+    run_git(
+        &repo_dir,
+        &["update-ref", "refs/remotes/origin/main", &main_sha],
+    );
+    run_git(&repo_dir, &["branch", "-D", "main"]);
+
+    let mut changed_origin = repo.changed_files_since(None, "main").unwrap();
+    changed_origin.sort();
+    assert_eq!(changed_origin, vec!["b.txt", "c.txt"]);
+    assert_eq!(repo.commits_ahead("main").unwrap(), 2);
+
+    // When neither main nor origin/main exists, count all commits on HEAD and diff vs empty tree.
+    run_git(&repo_dir, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_eq!(repo.commits_ahead("main").unwrap(), 3);
+    let mut changed_all = repo.changed_files_since(None, "main").unwrap();
+    changed_all.sort();
+    assert_eq!(changed_all, vec!["a.txt", "b.txt", "c.txt"]);
+}
+
+#[test]
+fn test_state_store_concurrent_tree_shas_do_not_clobber() {
+    let scratch = scratch_tempdir();
+    let store = StateStore::with_dirs(
+        scratch.path().join("primary"),
+        scratch.path().join("fallback"),
+        32,
+    );
+
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let stamp_a = TestStamp {
+        tree_sha: sha_a.to_owned(),
+        ok: true,
+    };
+    let stamp_b = TestStamp {
+        tree_sha: sha_b.to_owned(),
+        ok: false,
+    };
+
+    store
+        .write_json(StampKind::Verify, sha_a, &stamp_a)
+        .unwrap();
+    store
+        .write_json(StampKind::Verify, sha_b, &stamp_b)
+        .unwrap();
+    store
+        .write_json(StampKind::Review, sha_a, &stamp_b)
+        .unwrap();
+
+    assert_eq!(
+        store
+            .read_json::<TestStamp>(StampKind::Verify, sha_a)
+            .unwrap(),
+        Some(stamp_a)
+    );
+    assert_eq!(
+        store
+            .read_json::<TestStamp>(StampKind::Verify, sha_b)
+            .unwrap(),
+        Some(stamp_b.clone())
+    );
+    assert_eq!(
+        store
+            .read_json::<TestStamp>(StampKind::Review, sha_a)
+            .unwrap(),
+        Some(stamp_b)
+    );
+    assert_eq!(
+        store
+            .read_json::<TestStamp>(
+                StampKind::Verify,
+                "cccccccccccccccccccccccccccccccccccccccc",
+            )
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn test_state_store_falls_back_when_primary_unwritable() {
+    let scratch = scratch_tempdir();
+    let sha = "1111111111111111111111111111111111111111";
+    let stamp = TestStamp {
+        tree_sha: sha.to_owned(),
+        ok: true,
+    };
+
+    // (a) Regular file placed at primary (portable even under root).
+    let file_primary = scratch.path().join("primary-file");
+    let fallback_a = scratch.path().join("fallback-a");
+    std::fs::write(&file_primary, "collision\n").unwrap();
+    let store_a = StateStore::with_dirs(file_primary, fallback_a.clone(), 32);
+
+    let written_a = store_a.write_json(StampKind::Verify, sha, &stamp).unwrap();
+    assert_eq!(
+        written_a,
+        fallback_a.join("verify").join(format!("{sha}.json"))
+    );
+    assert!(written_a.is_file());
+    assert_eq!(
+        store_a
+            .read_json::<TestStamp>(StampKind::Verify, sha)
+            .unwrap(),
+        Some(stamp.clone())
+    );
+
+    // (b) Read-only parent dir (0o555 when non-root).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ro_parent = scratch.path().join("ro-parent");
+        std::fs::create_dir_all(&ro_parent).unwrap();
+        std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let probe = ro_parent.join(".write-probe");
+        let enforced_readonly = match std::fs::write(&probe, "x") {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                false
+            }
+            Err(_) => false,
+        };
+
+        if enforced_readonly {
+            let fallback_b = scratch.path().join("fallback-b");
+            let store_b =
+                StateStore::with_dirs(ro_parent.join("agent-state"), fallback_b.clone(), 32);
+            let written_b = store_b.write_json(StampKind::Verify, sha, &stamp).unwrap();
+            assert_eq!(
+                written_b,
+                fallback_b.join("verify").join(format!("{sha}.json"))
+            );
+            assert!(written_b.is_file());
+            assert_eq!(
+                store_b
+                    .read_json::<TestStamp>(StampKind::Verify, sha)
+                    .unwrap(),
+                Some(stamp)
+            );
+        }
+
+        // Restore write bit so TempDir cleanup succeeds.
+        std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn test_state_store_prunes_oldest_entries_beyond_cap() {
+    let scratch = scratch_tempdir();
+    let primary = scratch.path().join("primary");
+    let store = StateStore::with_dirs(primary.clone(), scratch.path().join("fallback"), 32);
+
+    let base_time = SystemTime::now() - Duration::from_secs(3600);
+    for i in 0..36usize {
+        let sha = format!("{i:040x}");
+        let stamp = TestStamp {
+            tree_sha: sha.clone(),
+            ok: true,
+        };
+        let path = store.write_json(StampKind::Verify, &sha, &stamp).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(base_time + Duration::from_secs(i as u64))
+            .unwrap();
+    }
+
+    let verify_dir = primary.join("verify");
+    let mut json_files: Vec<String> = std::fs::read_dir(&verify_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    json_files.sort();
+
+    assert_eq!(json_files.len(), 32);
+    for old_idx in 0..4usize {
+        let old_name = format!("{old_idx:040x}.json");
+        assert!(
+            !json_files.contains(&old_name),
+            "expected oldest stamp {old_name} to be pruned"
+        );
+    }
+    for kept_idx in 4..36usize {
+        let kept_name = format!("{kept_idx:040x}.json");
+        assert!(
+            json_files.contains(&kept_name),
+            "expected stamp {kept_name} to be retained"
+        );
+    }
+}
+
+#[test]
+fn test_state_store_rejects_invalid_tree_sha() {
+    let scratch = scratch_tempdir();
+    let store = StateStore::with_dirs(
+        scratch.path().join("primary"),
+        scratch.path().join("fallback"),
+        32,
+    );
+    let stamp = TestStamp {
+        tree_sha: "bad".to_owned(),
+        ok: true,
+    };
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "abc..def",
+        "a\0b",
+    ] {
+        assert!(
+            store.write_json(StampKind::Verify, bad, &stamp).is_err(),
+            "expected write_json to reject {bad:?}"
+        );
+        assert!(
+            store
+                .read_json::<TestStamp>(StampKind::Verify, bad)
+                .is_err(),
+            "expected read_json to reject {bad:?}"
+        );
+    }
 }
