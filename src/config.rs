@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ShieldError};
@@ -294,6 +295,38 @@ pub struct GovernanceConfig {
     pub schema_version: u32,
     pub rotation_seconds: u64,
     pub tiers: Vec<TierConfig>,
+    pub source_rules: Vec<SourceRuleConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceRuleConfig {
+    pub tiers: Vec<String>,
+    pub pattern: String,
+    pub sources_dir: String,
+    regex: Regex,
+    dir_matcher: Regex,
+}
+
+impl SourceRuleConfig {
+    pub fn applies_to_tier(&self, tier_name: &str) -> bool {
+        self.tiers.iter().any(|t| t == tier_name)
+    }
+
+    pub fn matches_source_path(&self, rel_posix: &str) -> bool {
+        self.dir_matcher.is_match(rel_posix)
+    }
+
+    pub fn matching_dirs(&self, texts: &[&str]) -> Vec<String> {
+        let mut dirs = BTreeSet::new();
+        for text in texts {
+            for caps in self.regex.captures_iter(text) {
+                if let Some(dir) = expand_sources_dir(&self.sources_dir, &caps) {
+                    dirs.insert(dir);
+                }
+            }
+        }
+        dirs.into_iter().collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +352,8 @@ struct RawGovernanceConfig {
     rotation_seconds: u64,
     #[serde(default)]
     tiers: Vec<RawTierConfig>,
+    #[serde(default)]
+    source_rules: Vec<RawSourceRuleConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -330,6 +365,14 @@ struct RawTierConfig {
     docs: Vec<String>,
     #[serde(default)]
     read_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSourceRuleConfig {
+    tiers: Vec<String>,
+    pattern: String,
+    sources_dir: String,
 }
 
 impl GovernanceConfig {
@@ -398,19 +441,62 @@ impl GovernanceConfig {
             });
         }
 
+        let mut source_rules = Vec::with_capacity(raw.source_rules.len());
+        for (idx, raw_rule) in raw.source_rules.into_iter().enumerate() {
+            let label = format!("source_rules[{idx}]");
+            if raw_rule.tiers.is_empty() {
+                return Err(ShieldError::Config(format!(
+                    "{label}: tiers must not be empty"
+                )));
+            }
+            for tier_name in &raw_rule.tiers {
+                if !seen_names.contains(tier_name) {
+                    return Err(ShieldError::Config(format!(
+                        "{label}: references undeclared tier {tier_name:?}"
+                    )));
+                }
+            }
+            if raw_rule.pattern.trim().is_empty() {
+                return Err(ShieldError::Config(format!(
+                    "{label}: pattern must not be empty"
+                )));
+            }
+            let regex = Regex::new(&raw_rule.pattern).map_err(|err| {
+                ShieldError::Config(format!(
+                    "{label}: invalid regex {:?}: {err}",
+                    raw_rule.pattern
+                ))
+            })?;
+            let normalized_dir = normalize_sources_dir(&label, &raw_rule.sources_dir)?;
+            let max_group = regex.captures_len().saturating_sub(1);
+            let dir_matcher = compile_sources_dir_matcher(&label, &normalized_dir, max_group)?;
+            source_rules.push(SourceRuleConfig {
+                tiers: raw_rule.tiers,
+                pattern: raw_rule.pattern,
+                sources_dir: normalized_dir,
+                regex,
+                dir_matcher,
+            });
+        }
+
         Ok(Self {
             schema_version: raw.schema_version,
             rotation_seconds: raw.rotation_seconds,
             tiers,
+            source_rules,
         })
     }
 
     pub fn resolve_tier(&self, rel_posix: &str) -> Option<&TierConfig> {
-        let mut normalized = rel_posix;
-        while let Some(rest) = normalized.strip_prefix("./") {
-            normalized = rest;
-        }
+        let normalized = strip_leading_dot_slash(rel_posix);
         self.tiers.iter().find(|tier| tier.matches(normalized))
+    }
+
+    pub fn is_source_path(&self, rel_posix: &str) -> bool {
+        let normalized = strip_leading_dot_slash(rel_posix);
+        self.source_rules
+            .iter()
+            .any(|rule| rule.matches_source_path(normalized))
     }
 }
 
@@ -467,29 +553,143 @@ fn validate_source_xor_content(
     }
 }
 
+fn strip_leading_dot_slash(path: &str) -> &str {
+    let mut normalized = path;
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
+    normalized
+}
+
+fn normalize_sources_dir(label: &str, raw: &str) -> Result<String> {
+    validate_relative_path(label, "sources_dir", raw)?;
+    let trimmed = strip_leading_dot_slash(raw).trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(ShieldError::Config(format!(
+            "{label}: sources_dir must not be empty"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+enum SourceDirSegment<'a> {
+    Literal(&'a str),
+    Group,
+}
+
+fn parse_sources_dir<'a>(
+    label: &str,
+    template: &'a str,
+    max_group: usize,
+) -> Result<Vec<SourceDirSegment<'a>>> {
+    let mut segments = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let prefix = &rest[..open];
+        if prefix.contains('}') {
+            return Err(ShieldError::Config(format!(
+                "{label}: sources_dir {template:?} contains stray '}}'"
+            )));
+        }
+        if !prefix.is_empty() {
+            segments.push(SourceDirSegment::Literal(prefix));
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return Err(ShieldError::Config(format!(
+                "{label}: sources_dir {template:?} contains unclosed '{{'"
+            )));
+        };
+        let token = &after_open[..close];
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ShieldError::Config(format!(
+                "{label}: sources_dir {template:?} contains invalid placeholder {{{token}}}"
+            )));
+        }
+        let index: usize = token.parse().map_err(|_| {
+            ShieldError::Config(format!(
+                "{label}: sources_dir {template:?} contains invalid capture index {{{token}}}"
+            ))
+        })?;
+        if index == 0 || index > max_group {
+            return Err(ShieldError::Config(format!(
+                "{label}: sources_dir {template:?} references capture {{{index}}} outside 1..={max_group}"
+            )));
+        }
+        segments.push(SourceDirSegment::Group);
+        rest = &after_open[close + 1..];
+    }
+    if rest.contains('}') {
+        return Err(ShieldError::Config(format!(
+            "{label}: sources_dir {template:?} contains stray '}}'"
+        )));
+    }
+    if !rest.is_empty() {
+        segments.push(SourceDirSegment::Literal(rest));
+    }
+    Ok(segments)
+}
+
+fn compile_sources_dir_matcher(label: &str, template: &str, max_group: usize) -> Result<Regex> {
+    let segments = parse_sources_dir(label, template, max_group)?;
+    let mut rx = String::from("^");
+    for seg in segments {
+        match seg {
+            SourceDirSegment::Literal(lit) => rx.push_str(&regex::escape(lit)),
+            SourceDirSegment::Group => rx.push_str(".+"),
+        }
+    }
+    rx.push_str("/.+$");
+    Regex::new(&rx).map_err(|err| {
+        ShieldError::Config(format!(
+            "{label}: failed to compile sources_dir matcher for {template:?}: {err}"
+        ))
+    })
+}
+
+fn expand_sources_dir(template: &str, caps: &Captures<'_>) -> Option<String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let close = after_open.find('}')?;
+        let index: usize = after_open[..close].parse().ok()?;
+        let matched = caps.get(index)?.as_str();
+        out.push_str(matched);
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 fn validate_doc_path(label: &str, doc: &str) -> Result<()> {
-    if doc.trim().is_empty() {
+    validate_relative_path(label, "doc path", doc)
+}
+
+fn validate_relative_path(label: &str, field: &str, path: &str) -> Result<()> {
+    if path.trim().is_empty() {
         return Err(ShieldError::Config(format!(
-            "{label}: doc path must not be empty"
+            "{label}: {field} must not be empty"
         )));
     }
-    if doc.contains('\0') {
+    if path.contains('\0') {
         return Err(ShieldError::Config(format!(
-            "{label}: doc path {doc:?} must not contain NUL bytes"
+            "{label}: {field} {path:?} must not contain NUL bytes"
         )));
     }
-    if Path::new(doc).is_absolute() || doc.starts_with('/') {
+    if Path::new(path).is_absolute() || path.starts_with('/') {
         return Err(ShieldError::Config(format!(
-            "{label}: doc path {doc:?} must be relative to the repository root"
+            "{label}: {field} {path:?} must be relative to the repository root"
         )));
     }
-    if doc.split(['/', '\\']).any(|seg| seg == "..")
-        || Path::new(doc)
+    if path.split(['/', '\\']).any(|seg| seg == "..")
+        || Path::new(path)
             .components()
             .any(|c| matches!(c, Component::ParentDir))
     {
         return Err(ShieldError::Config(format!(
-            "{label}: doc path {doc:?} must not contain '..' traversal components"
+            "{label}: {field} {path:?} must not contain '..' traversal components"
         )));
     }
     Ok(())

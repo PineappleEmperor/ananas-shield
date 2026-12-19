@@ -1,7 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use globset::GlobBuilder;
@@ -44,6 +45,7 @@ pub struct GovernanceGate {
     salt: String,
     gate_id: String,
     rotation_seconds: u64,
+    served: Mutex<HashMap<String, u64>>,
 }
 
 impl GovernanceGate {
@@ -87,6 +89,7 @@ impl GovernanceGate {
             salt,
             gate_id,
             rotation_seconds,
+            served: Mutex::new(HashMap::new()),
         })
     }
 
@@ -137,7 +140,19 @@ impl GovernanceGate {
         now: Option<u64>,
     ) -> Result<String> {
         let rel = self.safe_relpath(path)?;
-        let Some(tier) = self.config.resolve_tier(&rel) else {
+        let tier = self.config.resolve_tier(&rel);
+        let is_source = self.config.is_source_path(&rel);
+
+        if is_source && tier.is_none_or(|t| t.read_only) {
+            let body = self.read_existing_utf8(&rel)?;
+            let line_count = body.lines().count();
+            self.record_served(&rel, self.bucket(now));
+            return Ok(format!(
+                "Read-only source: {rel} ({line_count} lines) - recorded as read.\n\n===== {rel} ({line_count} lines) =====\n{body}"
+            ));
+        }
+
+        let Some(tier) = tier else {
             return Err(ShieldError::Gate(format!(
                 "{rel} is not governed; read it with the ordinary tools rather than through this gate"
             )));
@@ -158,6 +173,7 @@ impl GovernanceGate {
 
         let body = self.read_target_utf8(&rel)?;
         let line_count = body.lines().count();
+        self.record_served(&rel, self.bucket(now));
 
         if let Some(sha) = docs_sha {
             let file_sha = sha256_hex(body.as_bytes());
@@ -213,6 +229,7 @@ impl GovernanceGate {
         }
 
         let after = apply_patch(&rel, &before, old_string, new_string)?;
+        self.check_source_rules(&rel, tier, old_string, new_string, now)?;
         let target = self.repo.join(&rel);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
@@ -335,6 +352,85 @@ impl GovernanceGate {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
             Err(err) => Err(ShieldError::Gate(format!("failed to read {rel}: {err}"))),
         }
+    }
+
+    fn read_existing_utf8(&self, rel: &str) -> Result<String> {
+        let target = self.repo.join(rel);
+        match std::fs::read(&target) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|err| ShieldError::Gate(format!("{rel} is not valid UTF-8: {err}"))),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(ShieldError::Gate(format!("{rel} not found")))
+            }
+            Err(err) => Err(ShieldError::Gate(format!("failed to read {rel}: {err}"))),
+        }
+    }
+
+    fn record_served(&self, rel: &str, bucket: u64) {
+        let mut served = self.served.lock().unwrap_or_else(|err| err.into_inner());
+        served.insert(rel.to_owned(), bucket);
+    }
+
+    fn is_served_in_window(&self, rel: &str, bucket: u64) -> bool {
+        let prev = bucket.saturating_sub(1);
+        let served = self.served.lock().unwrap_or_else(|err| err.into_inner());
+        served
+            .get(rel)
+            .is_some_and(|&seen| seen >= prev && seen <= bucket)
+    }
+
+    fn check_source_rules(
+        &self,
+        rel: &str,
+        tier: &TierConfig,
+        old_string: &str,
+        new_string: &str,
+        now: Option<u64>,
+    ) -> Result<()> {
+        let bucket = self.bucket(now);
+        let mut unread = BTreeSet::new();
+
+        for rule in &self.config.source_rules {
+            if !rule.applies_to_tier(&tier.name) {
+                continue;
+            }
+            for raw_dir in rule.matching_dirs(&[old_string, new_string]) {
+                let dir_rel = self.safe_relpath(&raw_dir)?;
+                let dir_abs = self.repo.join(&dir_rel);
+                match std::fs::symlink_metadata(&dir_abs) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(ShieldError::Gate(format!(
+                            "cannot inspect source directory {dir_rel}: {err}"
+                        )));
+                    }
+                }
+
+                let mut files = Vec::new();
+                self.walk_dir(&dir_abs, &mut |file_rel, _| {
+                    files.push(file_rel);
+                    Ok(())
+                })?;
+                if files.is_empty() {
+                    continue;
+                }
+                for file_rel in files {
+                    if !self.is_served_in_window(&file_rel, bucket) {
+                        unread.insert(file_rel);
+                    }
+                }
+            }
+        }
+
+        if !unread.is_empty() {
+            let listed = unread.into_iter().collect::<Vec<_>>().join("\n  ");
+            return Err(ShieldError::Gate(format!(
+                "cannot patch {rel}: unread required source file(s):\n  {listed}\nCall get_file on each path first."
+            )));
+        }
+        Ok(())
     }
 
     fn bucket(&self, now: Option<u64>) -> u64 {

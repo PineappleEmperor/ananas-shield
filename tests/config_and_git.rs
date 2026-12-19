@@ -895,3 +895,169 @@ fn test_git_repo_rejects_option_injection_and_invalid_refs() {
         );
     }
 }
+
+#[test]
+fn test_governance_config_source_rules_default_empty() {
+    let raw = r#"
+schema_version = 1
+
+[[tiers]]
+name = "reference"
+patterns = ["reference/**"]
+docs = ["AGENTS.md"]
+"#;
+    let cfg = GovernanceConfig::from_toml(raw).unwrap();
+    assert!(cfg.source_rules.is_empty());
+}
+
+#[test]
+fn test_governance_config_source_rules_validation() {
+    let valid = r#"
+schema_version = 1
+
+[[tiers]]
+name = "reference"
+patterns = ["reference/**"]
+docs = ["AGENTS.md"]
+
+[[source_rules]]
+tiers = ["reference"]
+pattern = '\b(20\d{2}\.\d{1,2})\b'
+sources_dir = "docs/release/{1}"
+
+[[source_rules]]
+tiers = ["reference"]
+pattern = 'api-v([0-9]+)-([a-z]+)'
+sources_dir = "docs/api/{1}/{2}/"
+
+[[source_rules]]
+tiers = ["reference"]
+pattern = 'DEPRECATED'
+sources_dir = "docs/deprecations"
+"#;
+    let cfg = GovernanceConfig::from_toml(valid).unwrap();
+    assert_eq!(cfg.source_rules.len(), 3);
+    assert_eq!(cfg.source_rules[0].sources_dir, "docs/release/{1}");
+    assert_eq!(cfg.source_rules[1].sources_dir, "docs/api/{1}/{2}");
+    assert_eq!(cfg.source_rules[2].sources_dir, "docs/deprecations");
+
+    let invalid_cases = [
+        // Empty tiers list.
+        r#"
+tiers = []
+pattern = '(a)'
+sources_dir = "docs/{1}"
+"#,
+        // Undeclared tier.
+        r#"
+tiers = ["missing"]
+pattern = '(a)'
+sources_dir = "docs/{1}"
+"#,
+        // Empty pattern.
+        r#"
+tiers = ["reference"]
+pattern = ""
+sources_dir = "docs/static"
+"#,
+        // Whitespace-only pattern.
+        r#"
+tiers = ["reference"]
+pattern = "   "
+sources_dir = "docs/static"
+"#,
+        // Invalid regex.
+        r#"
+tiers = ["reference"]
+pattern = "[unclosed"
+sources_dir = "docs/static"
+"#,
+        // Empty sources_dir.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = ""
+"#,
+        // Absolute sources_dir.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "/etc/{1}"
+"#,
+        // Traversal in sources_dir.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "docs/../outside/{1}"
+"#,
+        // Backslash traversal in sources_dir.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "docs\\..\\outside\\{1}"
+"#,
+        // Bare parent dir.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = ".."
+"#,
+        // NUL byte in sources_dir.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "docs/a\u0000b"
+"#,
+        // Group index 0 is rejected ({1}..{N}).
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "docs/{0}"
+"#,
+        // Out-of-range capture group.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "docs/{2}"
+"#,
+        // Non-numeric placeholder.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "docs/{name}"
+"#,
+        // Unclosed placeholder.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "docs/{1"
+"#,
+        // Unknown field.
+        r#"
+tiers = ["reference"]
+pattern = '(a)'
+sources_dir = "docs/{1}"
+extra = true
+"#,
+    ];
+
+    for case in invalid_cases {
+        let raw = format!(
+            r#"
+schema_version = 1
+
+[[tiers]]
+name = "reference"
+patterns = ["reference/**"]
+docs = ["AGENTS.md"]
+
+[[source_rules]]
+{case}
+"#
+        );
+        assert!(
+            GovernanceConfig::from_toml(&raw).is_err(),
+            "expected source_rule case to be rejected:\n{case}"
+        );
+    }
+}

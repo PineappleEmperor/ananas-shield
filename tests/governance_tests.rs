@@ -1059,3 +1059,615 @@ fn test_mcp_gate_error_returns_refused_without_crashing() {
     assert_eq!(responses[7]["id"], "alive");
     assert_eq!(responses[7]["result"], json!({}));
 }
+
+fn source_rules_config() -> GovernanceConfig {
+    GovernanceConfig::from_toml(
+        r#"
+schema_version = 1
+rotation_seconds = 100
+
+[[tiers]]
+name = "reference"
+patterns = ["reference/**"]
+docs = ["docs/rules.md"]
+
+[[tiers]]
+name = "code"
+patterns = ["src/**"]
+docs = ["docs/rules.md"]
+
+[[tiers]]
+name = "ro_sources"
+patterns = ["docs/ro-release/**"]
+docs = ["docs/rules.md"]
+read_only = true
+
+[[source_rules]]
+tiers = ["reference"]
+pattern = '\b(20\d{2}\.\d{1,2})\b'
+sources_dir = "docs/release/{1}"
+
+[[source_rules]]
+tiers = ["reference"]
+pattern = '\b(20\d{2}\.\d{1,2})\b'
+sources_dir = "docs/ro-release/{1}"
+"#,
+    )
+    .unwrap()
+}
+
+fn setup_source_rules_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let scratch = scratch_tempdir();
+    let repo = scratch.path().join("repo");
+    let outside = scratch.path().join("outside");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    write_file(&repo.join("docs/rules.md"), "# Rules\n");
+    write_file(&repo.join("reference/guide.md"), "intro\nversion 2026.1\n");
+    write_file(&repo.join("src/main.txt"), "version 2026.1\n");
+    write_file(&repo.join("docs/release/README.md"), "top-level readme\n");
+    write_file(&repo.join("docs/release/2026.1/a.md"), "release 2026.1 a\n");
+    write_file(&repo.join("docs/release/2026.1/b.md"), "release 2026.1 b\n");
+    write_file(
+        &repo.join("docs/release/2026.1/sub/deep.md"),
+        "release 2026.1 deep\n",
+    );
+    write_file(&repo.join("docs/release/2026.2/c.md"), "release 2026.2 c\n");
+    write_file(
+        &repo.join("docs/ro-release/2026.1/note.md"),
+        "ro note 2026.1\n",
+    );
+    write_file(
+        &repo.join("docs/release-other/2026.1/x.md"),
+        "wrong sibling dir\n",
+    );
+    write_file(&outside.join("secret.md"), "outside secret\n");
+
+    (scratch, repo, outside)
+}
+
+#[test]
+fn test_source_rules_allow_get_file_without_receipt_or_edit_key() {
+    let (_scratch, repo, _outside) = setup_source_rules_repo();
+    let gate = GovernanceGate::with_identity(
+        repo.clone(),
+        source_rules_config(),
+        "0011223344556677".to_owned(),
+        "50ce".to_owned(),
+        100,
+    )
+    .unwrap();
+
+    // Untiered file inside a configured sources_dir: readable with no ReceiptKey, no EditKey issued.
+    let src_out = gate
+        .get_file("docs/release/2026.1/a.md", None, Some(1000))
+        .unwrap();
+    assert!(src_out.contains("release 2026.1 a"));
+    assert!(!src_out.contains(EDIT_PREFIX));
+    assert!(!src_out.contains("EditKey"));
+
+    // Read-only tier file inside a configured sources_dir: also no ReceiptKey and no EditKey.
+    let ro_out = gate
+        .get_file("docs/ro-release/2026.1/note.md", None, Some(1000))
+        .unwrap();
+    assert!(ro_out.contains("ro note 2026.1"));
+    assert!(!ro_out.contains(EDIT_PREFIX));
+    assert!(!ro_out.contains("EditKey"));
+
+    // patch_file on either remains refused.
+    assert!(
+        gate.patch_file("docs/release/2026.1/a.md", "a", "b", None, Some(1000))
+            .is_err()
+    );
+    assert!(
+        gate.patch_file(
+            "docs/ro-release/2026.1/note.md",
+            "ro",
+            "rw",
+            None,
+            Some(1000)
+        )
+        .is_err()
+    );
+
+    // Non-existent file inside sources_dir is refused (not treated as an empty creatable file).
+    assert!(
+        gate.get_file("docs/release/2026.1/missing.md", None, Some(1000))
+            .is_err()
+    );
+
+    // Files outside sources_dir templates are still refused.
+    assert!(
+        gate.get_file("docs/release/README.md", None, Some(1000))
+            .is_err()
+    );
+    assert!(
+        gate.get_file("docs/release-other/2026.1/x.md", None, Some(1000))
+            .is_err()
+    );
+}
+
+#[test]
+fn test_source_rules_block_patch_until_all_matching_files_served() {
+    let (_scratch, repo, _outside) = setup_source_rules_repo();
+    let gate = GovernanceGate::with_identity(
+        repo.clone(),
+        source_rules_config(),
+        "0011223344556677".to_owned(),
+        "cafe".to_owned(),
+        100,
+    )
+    .unwrap();
+
+    let rkey = extract_key(
+        &gate.get_docs("reference", Some(1000)).unwrap(),
+        RECEIPT_PREFIX,
+    );
+    let ekey = extract_key(
+        &gate
+            .get_file("reference/guide.md", Some(&rkey), Some(1000))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+
+    // Patch touches 2026.1 (old_string) and 2026.2 (new_string) across two source rules.
+    let err = gate
+        .patch_file(
+            "reference/guide.md",
+            "version 2026.1",
+            "version 2026.2",
+            Some(&ekey),
+            Some(1000),
+        )
+        .unwrap_err()
+        .to_string();
+
+    let expected = [
+        "docs/release/2026.1/a.md",
+        "docs/release/2026.1/b.md",
+        "docs/release/2026.1/sub/deep.md",
+        "docs/release/2026.2/c.md",
+        "docs/ro-release/2026.1/note.md",
+    ];
+    let mut last_pos = 0usize;
+    for path in expected {
+        let pos = err[last_pos..]
+            .find(path)
+            .unwrap_or_else(|| panic!("expected sorted path {path} in error:\n{err}"));
+        last_pos += pos + path.len();
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.join("reference/guide.md")).unwrap(),
+        "intro\nversion 2026.1\n"
+    );
+
+    // Read all but one file.
+    for path in &expected[..expected.len() - 1] {
+        gate.get_file(path, None, Some(1000)).unwrap();
+    }
+    let err_one_left = gate
+        .patch_file(
+            "reference/guide.md",
+            "version 2026.1",
+            "version 2026.2",
+            Some(&ekey),
+            Some(1000),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err_one_left.contains("docs/ro-release/2026.1/note.md"));
+    assert!(!err_one_left.contains("docs/release/2026.1/a.md"));
+
+    // Read the final file; patch now succeeds.
+    gate.get_file("docs/ro-release/2026.1/note.md", None, Some(1000))
+        .unwrap();
+    let ok = gate
+        .patch_file(
+            "reference/guide.md",
+            "version 2026.1",
+            "version 2026.2",
+            Some(&ekey),
+            Some(1000),
+        )
+        .unwrap();
+    assert!(ok.contains("wrote reference/guide.md"));
+
+    // Non-matching tier (`code`) is unaffected by rules targeting `reference`.
+    let code_rkey = extract_key(&gate.get_docs("code", Some(1200)).unwrap(), RECEIPT_PREFIX);
+    let code_ekey = extract_key(
+        &gate
+            .get_file("src/main.txt", Some(&code_rkey), Some(1200))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+    let code_ok = gate
+        .patch_file(
+            "src/main.txt",
+            "version 2026.1",
+            "version 2026.2",
+            Some(&code_ekey),
+            Some(1200),
+        )
+        .unwrap();
+    assert!(code_ok.contains("wrote src/main.txt"));
+
+    // Boundary between old_string and new_string must not fabricate a match.
+    write_file(&repo.join("reference/boundary.md"), "2026\n");
+    write_file(&repo.join("docs/release/2026.9/z.md"), "z\n");
+    let b_ekey = extract_key(
+        &gate
+            .get_file("reference/boundary.md", Some(&rkey), Some(1000))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+    assert!(
+        gate.patch_file(
+            "reference/boundary.md",
+            "2026",
+            ".9",
+            Some(&b_ekey),
+            Some(1000)
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn test_source_rules_skip_missing_or_empty_source_dir() {
+    let (_scratch, repo, _outside) = setup_source_rules_repo();
+    std::fs::create_dir_all(repo.join("docs/release/2025.1/empty-sub")).unwrap();
+
+    let gate = GovernanceGate::with_identity(
+        repo.clone(),
+        source_rules_config(),
+        "0011223344556677".to_owned(),
+        "5c1f".to_owned(),
+        100,
+    )
+    .unwrap();
+
+    let rkey = extract_key(
+        &gate.get_docs("reference", Some(1000)).unwrap(),
+        RECEIPT_PREFIX,
+    );
+    let ekey = extract_key(
+        &gate
+            .get_file("reference/guide.md", Some(&rkey), Some(1000))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+
+    // 2099.1 does not exist; 2025.1 has no regular files -> both skipped.
+    let ekey2 = extract_key(
+        &gate
+            .patch_file(
+                "reference/guide.md",
+                "intro",
+                "see 2099.1 and 2025.1",
+                Some(&ekey),
+                Some(1000),
+            )
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+    assert_ne!(ekey2, ekey);
+}
+
+#[test]
+fn test_source_rules_rotation_window_grace_and_expiry() {
+    let (_scratch, repo, _outside) = setup_source_rules_repo();
+    write_file(&repo.join("reference/ver.md"), "target 2026.2\n");
+
+    let gate = GovernanceGate::with_identity(
+        repo,
+        source_rules_config(),
+        "0011223344556677".to_owned(),
+        "717e".to_owned(),
+        100,
+    )
+    .unwrap();
+
+    // Bucket 0 edge case (saturating_sub(1) must not underflow).
+    let rkey0 = extract_key(
+        &gate.get_docs("reference", Some(0)).unwrap(),
+        RECEIPT_PREFIX,
+    );
+    let ekey0 = extract_key(
+        &gate
+            .get_file("reference/ver.md", Some(&rkey0), Some(0))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+    gate.get_file("docs/release/2026.2/c.md", None, Some(0))
+        .unwrap();
+    assert!(
+        gate.patch_file(
+            "reference/ver.md",
+            "target 2026.2",
+            "target 2026.2",
+            Some(&ekey0),
+            Some(0),
+        )
+        .is_ok()
+    );
+
+    // Served at bucket 10 (t=1000).
+    let rkey10 = extract_key(
+        &gate.get_docs("reference", Some(1000)).unwrap(),
+        RECEIPT_PREFIX,
+    );
+    let ekey10 = extract_key(
+        &gate
+            .get_file("reference/ver.md", Some(&rkey10), Some(1000))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+    gate.get_file("docs/release/2026.2/c.md", None, Some(1000))
+        .unwrap();
+
+    // Same bucket (10) succeeds.
+    assert!(
+        gate.patch_file(
+            "reference/ver.md",
+            "target 2026.2",
+            "target 2026.2",
+            Some(&ekey10),
+            Some(1050),
+        )
+        .is_ok()
+    );
+
+    // Grace bucket (11) succeeds.
+    assert!(
+        gate.patch_file(
+            "reference/ver.md",
+            "target 2026.2",
+            "target 2026.2",
+            Some(&ekey10),
+            Some(1150),
+        )
+        .is_ok()
+    );
+
+    // Bucket 12: source expired, even with a fresh EditKey.
+    let rkey12 = extract_key(
+        &gate.get_docs("reference", Some(1200)).unwrap(),
+        RECEIPT_PREFIX,
+    );
+    let ekey12 = extract_key(
+        &gate
+            .get_file("reference/ver.md", Some(&rkey12), Some(1200))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+    let expired_err = gate
+        .patch_file(
+            "reference/ver.md",
+            "target 2026.2",
+            "target 2026.2",
+            Some(&ekey12),
+            Some(1200),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(expired_err.contains("docs/release/2026.2/c.md"));
+
+    // Re-read at bucket 12 -> patch succeeds at bucket 12, but refused if clock is in bucket 11.
+    gate.get_file("docs/release/2026.2/c.md", None, Some(1200))
+        .unwrap();
+    assert!(
+        gate.patch_file(
+            "reference/ver.md",
+            "target 2026.2",
+            "target 2026.2",
+            Some(&ekey12),
+            Some(1150),
+        )
+        .is_err()
+    );
+    assert!(
+        gate.patch_file(
+            "reference/ver.md",
+            "target 2026.2",
+            "target 2026.2",
+            Some(&ekey12),
+            Some(1200),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn test_source_rules_reject_escaping_capture_or_symlink() {
+    let (_scratch, repo, outside) = setup_source_rules_repo();
+    write_file(&repo.join("reference/ref.md"), "body\n");
+    symlink(&outside, repo.join("docs/ext-link")).unwrap();
+
+    let cfg = GovernanceConfig::from_toml(
+        r#"
+schema_version = 1
+
+[[tiers]]
+name = "reference"
+patterns = ["reference/**"]
+docs = ["docs/rules.md"]
+
+[[source_rules]]
+tiers = ["reference"]
+pattern = 'ref:(\S+)'
+sources_dir = "docs/{1}"
+"#,
+    )
+    .unwrap();
+    let gate = GovernanceGate::with_identity(
+        repo.clone(),
+        cfg,
+        "0011223344556677".to_owned(),
+        "e5ca".to_owned(),
+        3600,
+    )
+    .unwrap();
+
+    let rkey = extract_key(
+        &gate.get_docs("reference", Some(7200)).unwrap(),
+        RECEIPT_PREFIX,
+    );
+    let ekey = extract_key(
+        &gate
+            .get_file("reference/ref.md", Some(&rkey), Some(7200))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+
+    // Traversal capture must fail closed.
+    let err_trav = gate
+        .patch_file(
+            "reference/ref.md",
+            "body",
+            "ref:../../outside",
+            Some(&ekey),
+            Some(7200),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err_trav.contains("escapes repository"), "err: {err_trav}");
+
+    // Symlink pointing outside repo must fail closed.
+    let err_sym = gate
+        .patch_file(
+            "reference/ref.md",
+            "body",
+            "ref:ext-link",
+            Some(&ekey),
+            Some(7200),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err_sym.contains("escapes repository"), "err: {err_sym}");
+
+    assert_eq!(
+        std::fs::read_to_string(repo.join("reference/ref.md")).unwrap(),
+        "body\n"
+    );
+}
+
+#[test]
+fn test_source_rules_via_mcp_stdio() {
+    let (_scratch, repo, _outside) = setup_source_rules_repo();
+    write_file(&repo.join("reference/mcp.md"), "start\n");
+
+    let gate = GovernanceGate::with_identity(
+        repo.clone(),
+        source_rules_config(),
+        "0011223344556677".to_owned(),
+        "face".to_owned(),
+        3600,
+    )
+    .unwrap();
+
+    let (docs_res, _) = run_mcp(
+        &gate,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_docs", "arguments": { "tier": "reference" } }
+        })
+        .to_string()],
+    );
+    let rkey = extract_key(
+        docs_res[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+        RECEIPT_PREFIX,
+    );
+
+    let (file_res, _) = run_mcp(
+        &gate,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "get_file", "arguments": { "path": "reference/mcp.md", "ReceiptKey": rkey } }
+        })
+        .to_string()],
+    );
+    let ekey = extract_key(
+        file_res[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+
+    // Patch referencing 2026.2 is refused before reading docs/release/2026.2/c.md.
+    let (refused_res, _) = run_mcp(
+        &gate,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": {
+                    "path": "reference/mcp.md",
+                    "old_string": "start",
+                    "new_string": "use 2026.2",
+                    "EditKey": ekey
+                }
+            }
+        })
+        .to_string()],
+    );
+    assert_eq!(refused_res[0]["result"]["isError"], true);
+    assert!(
+        refused_res[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("docs/release/2026.2/c.md")
+    );
+
+    // Read source via MCP with no ReceiptKey -> no EditKey returned.
+    let (src_res, _) = run_mcp(
+        &gate,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "get_file",
+                "arguments": { "path": "docs/release/2026.2/c.md" }
+            }
+        })
+        .to_string()],
+    );
+    assert!(src_res[0]["result"].get("isError").is_none());
+    let src_text = src_res[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(src_text.contains("release 2026.2 c"));
+    assert!(!src_text.contains(EDIT_PREFIX));
+
+    // Retry patch -> succeeds because served state persisted across serve_stdio calls on the same gate.
+    let (ok_res, _) = run_mcp(
+        &gate,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": {
+                    "path": "reference/mcp.md",
+                    "old_string": "start",
+                    "new_string": "use 2026.2",
+                    "EditKey": ekey
+                }
+            }
+        })
+        .to_string()],
+    );
+    assert!(ok_res[0]["result"].get("isError").is_none());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("reference/mcp.md")).unwrap(),
+        "use 2026.2\n"
+    );
+}
