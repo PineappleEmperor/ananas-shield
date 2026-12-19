@@ -35,6 +35,8 @@ pub fn merge_gemini_settings(
 
     if enabled {
         ensure_gemini_context_files(&mut root)?;
+    } else {
+        prune_gemini_context_files(&mut root)?;
     }
 
     let desired = if enabled {
@@ -89,7 +91,7 @@ pub(crate) fn has_managed_claude_hooks(raw: &str) -> Result<bool> {
 
 pub(crate) fn has_managed_gemini_entries(raw: &str) -> Result<bool> {
     let root = parse_root_object(Some(raw), ".gemini/settings.json")?;
-    Ok(hooks_has_managed(&root) || mcp_has_governance(&root))
+    Ok(hooks_has_managed(&root) || mcp_has_governance(&root) || gemini_has_managed_context(&root))
 }
 
 pub(crate) fn has_managed_antigravity_hooks(raw: &str) -> Result<bool> {
@@ -329,10 +331,41 @@ fn hooks_has_managed(root: &Map<String, Value>) -> bool {
     })
 }
 
+fn is_managed_governance_server(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let cmd_ok = obj.get("command").and_then(Value::as_str) == Some("ananas-shield");
+    let args_ok = obj
+        .get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|args| {
+            args.len() == 1 && args.first().and_then(Value::as_str) == Some("governance-mcp")
+        });
+    cmd_ok && args_ok
+}
+
 fn mcp_has_governance(root: &Map<String, Value>) -> bool {
     root.get("mcpServers")
         .and_then(Value::as_object)
-        .is_some_and(|servers| servers.contains_key(GOVERNANCE_SERVER_KEY))
+        .and_then(|servers| servers.get(GOVERNANCE_SERVER_KEY))
+        .is_some_and(is_managed_governance_server)
+}
+
+fn gemini_has_managed_context(root: &Map<String, Value>) -> bool {
+    let Some(files) = root
+        .get("context")
+        .and_then(Value::as_object)
+        .and_then(|ctx| ctx.get("fileName"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    !files.is_empty()
+        && files.iter().all(|v| {
+            v.as_str()
+                .is_some_and(|s| GEMINI_CONTEXT_FILES.contains(&s))
+        })
 }
 
 fn prune_and_append_hooks(
@@ -340,7 +373,7 @@ fn prune_and_append_hooks(
     desired: BTreeMap<String, Vec<Value>>,
     label: &str,
 ) -> Result<()> {
-    let mut hooks = match root.remove("hooks") {
+    let hooks = match root.remove("hooks") {
         None => Map::new(),
         Some(Value::Object(map)) => map,
         Some(_) => {
@@ -351,7 +384,7 @@ fn prune_and_append_hooks(
     };
 
     let mut pruned = Map::new();
-    for (event, val) in std::mem::take(&mut hooks) {
+    for (event, val) in hooks {
         match val {
             Value::Array(entries) => {
                 let mut kept = Vec::with_capacity(entries.len());
@@ -449,6 +482,30 @@ fn ensure_gemini_context_files(root: &mut Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
+fn prune_gemini_context_files(root: &mut Map<String, Value>) -> Result<()> {
+    let Some(context_val) = root.get_mut("context") else {
+        return Ok(());
+    };
+    let Value::Object(context) = context_val else {
+        return Err(ShieldError::Config(
+            ".gemini/settings.json: expected \"context\" to be a JSON object".to_owned(),
+        ));
+    };
+    if let Some(Value::Array(files)) = context.get("fileName")
+        && !files.is_empty()
+        && files.iter().all(|v| {
+            v.as_str()
+                .is_some_and(|s| GEMINI_CONTEXT_FILES.contains(&s))
+        })
+    {
+        context.remove("fileName");
+    }
+    if context.is_empty() {
+        root.remove("context");
+    }
+    Ok(())
+}
+
 fn merge_mcp_servers(
     root: &mut Map<String, Value>,
     include_governance: bool,
@@ -479,7 +536,12 @@ fn merge_mcp_servers(
                 "{label}: expected \"mcpServers\" to be a JSON object"
             )));
         };
-        servers.remove(GOVERNANCE_SERVER_KEY);
+        if servers
+            .get(GOVERNANCE_SERVER_KEY)
+            .is_some_and(is_managed_governance_server)
+        {
+            servers.remove(GOVERNANCE_SERVER_KEY);
+        }
         if servers.is_empty() {
             root.remove("mcpServers");
         }

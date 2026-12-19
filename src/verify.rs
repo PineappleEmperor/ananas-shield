@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::LazyLock;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
@@ -19,6 +20,10 @@ pub struct VerifyStamp {
     pub prose_changed: bool,
     pub prose_files: Vec<String>,
     pub commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub dirty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +43,8 @@ pub fn run_verify(
     let repo = GitRepo::discover(repo_root)?;
     let config = ShieldConfig::load(&repo.toplevel)?;
 
-    if repo.is_dirty_tracked()? && !allow_dirty {
+    let initially_dirty = repo.is_dirty_tracked()?;
+    if initially_dirty && !allow_dirty {
         return Err(ShieldError::CommandFailed(
             "working tree has uncommitted tracked changes (pass --allow-dirty to override)"
                 .to_owned(),
@@ -75,6 +81,16 @@ pub fn run_verify(
         )));
     }
 
+    let post_dirty = repo.is_dirty_tracked()?;
+    if post_dirty && !allow_dirty {
+        return Err(ShieldError::CommandFailed(
+            "working tree became dirty during verification".to_owned(),
+        ));
+    }
+
+    let effective_base = base_override
+        .unwrap_or(&config.verify.base_branch)
+        .to_owned();
     let changed = repo.changed_files_since(base_override, &config.verify.base_branch)?;
     let matcher = build_prose_matcher(&config.verify.prose_paths)?;
     let mut prose_files: Vec<String> = changed
@@ -97,6 +113,8 @@ pub fn run_verify(
         prose_changed,
         prose_files,
         commands: config.verify.commands,
+        base_branch: Some(effective_base),
+        dirty: initially_dirty || post_dirty,
     };
 
     StateStore::for_repo(&repo).write_json(StampKind::Verify, &tree_sha, &stamp)?;
@@ -131,7 +149,9 @@ pub fn run_review_stamp(
     } else if let Some(raw) = verdict {
         normalize_verdict(raw)?
     } else {
-        "pass".to_owned()
+        return Err(ShieldError::InvalidArg(
+            "pass either --verdict <pass|fail> or --verdict-file <path>".to_owned(),
+        ));
     };
 
     let recorded_at = jiff::Timestamp::now().to_string();
@@ -176,10 +196,15 @@ fn normalize_verdict(raw: &str) -> Result<String> {
 }
 
 fn parse_verdict_file(text: &str, expected_tree_sha: &str) -> Result<String> {
-    let verdict_re = Regex::new(r"(?im)^VERDICT:[ \t]*(pass|fail)[ \t]*\r?$").map_err(|err| {
+    static VERDICT_LINE_RE: LazyLock<std::result::Result<Regex, regex::Error>> =
+        LazyLock::new(|| Regex::new(r"(?im)^VERDICT:[ \t]*(.*?)[ \t]*\r?$"));
+    static TREE_LINE_RE: LazyLock<std::result::Result<Regex, regex::Error>> =
+        LazyLock::new(|| Regex::new(r"(?im)^TREE_SHA:[ \t]*(.*?)[ \t]*\r?$"));
+
+    let verdict_re = VERDICT_LINE_RE.as_ref().map_err(|err| {
         ShieldError::InvalidArg(format!("failed to compile verdict regex: {err}"))
     })?;
-    let tree_re = Regex::new(r"(?im)^TREE_SHA:[ \t]*([0-9a-f]{40})[ \t]*\r?$").map_err(|err| {
+    let tree_re = TREE_LINE_RE.as_ref().map_err(|err| {
         ShieldError::InvalidArg(format!("failed to compile tree_sha regex: {err}"))
     })?;
 
@@ -191,13 +216,19 @@ fn parse_verdict_file(text: &str, expected_tree_sha: &str) -> Result<String> {
             ));
         }
         seen_tree_sha = true;
-        if let Some(matched) = caps.get(1) {
-            let file_sha = matched.as_str().to_ascii_lowercase();
-            if file_sha != expected_tree_sha {
-                return Err(ShieldError::InvalidArg(format!(
-                    "verdict file TREE_SHA mismatch: expected {expected_tree_sha}, got {file_sha}"
-                )));
-            }
+        let raw_sha = caps.get(1).map_or("", |m| m.as_str()).trim();
+        let valid_hex = (raw_sha.len() == 40 || raw_sha.len() == 64)
+            && raw_sha.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_hex {
+            return Err(ShieldError::InvalidArg(format!(
+                "verdict file contains invalid TREE_SHA {raw_sha:?}"
+            )));
+        }
+        let file_sha = raw_sha.to_ascii_lowercase();
+        if file_sha != expected_tree_sha {
+            return Err(ShieldError::InvalidArg(format!(
+                "verdict file TREE_SHA mismatch: expected {expected_tree_sha}, got {file_sha}"
+            )));
         }
     }
 
@@ -208,7 +239,8 @@ fn parse_verdict_file(text: &str, expected_tree_sha: &str) -> Result<String> {
                 "verdict file must not contain duplicate VERDICT lines".to_owned(),
             ));
         }
-        verdict = caps.get(1).map(|m| m.as_str().to_ascii_lowercase());
+        let raw_verdict = caps.get(1).map_or("", |m| m.as_str()).trim();
+        verdict = Some(normalize_verdict(raw_verdict)?);
     }
 
     verdict.ok_or_else(|| {

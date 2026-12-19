@@ -10,14 +10,14 @@ pub enum ShieldError {
     Git(String),
     #[error("command failed: {0}")]
     CommandFailed(String),
+    #[error("sync drift detected: {0}")]
+    SyncDrift(String),
     #[error("gate refused: {0}")]
     Gate(String),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid argument: {0}")]
     InvalidArg(String),
-    #[error("not implemented: {0}")]
-    NotImplemented(String),
 }
 
 pub type Result<T> = std::result::Result<T, ShieldError>;

@@ -1,11 +1,13 @@
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Component, Path};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ShieldError};
+use crate::path::{resolve_path_to_repo, strip_leading_dot_slash};
 
 pub const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_BASE_BRANCH: &str = "main";
@@ -56,6 +58,15 @@ impl ShieldConfig {
         Self::from_toml(&text)
     }
 
+    pub fn load_optional(repo_root: &Path) -> Result<Option<Self>> {
+        let path = repo_root.join(".agents").join("shield.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::from_toml(&text).map(Some),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     pub fn from_toml(text: &str) -> Result<Self> {
         let mut cfg: Self =
             toml::from_str(text).map_err(|err| ShieldError::Config(err.to_string()))?;
@@ -101,11 +112,7 @@ impl ShieldConfig {
             validate_glob("verify.prose_paths", pattern)?;
         }
 
-        if self.governance.config.trim().is_empty() {
-            return Err(ShieldError::Config(
-                "governance.config must not be empty".to_owned(),
-            ));
-        }
+        validate_relative_path("governance", "config", &self.governance.config)?;
 
         let mut seen_rule_ids = HashSet::new();
         for rule in &self.rules {
@@ -258,9 +265,19 @@ impl Default for GovernanceSection {
 }
 
 impl GovernanceSection {
+    pub fn resolve_config_path(&self, repo_root: &Path) -> Result<PathBuf> {
+        validate_relative_path("governance", "config", &self.config)?;
+        let canon_repo = std::fs::canonicalize(repo_root)?;
+        let (resolved, _) = resolve_path_to_repo(&canon_repo, Path::new(&self.config))
+            .map_err(|err| ShieldError::Config(format!("governance.config: {err}")))?;
+        Ok(resolved)
+    }
+
     pub fn effective_enabled(&self, repo_root: &Path) -> bool {
-        self.enabled
-            .unwrap_or_else(|| repo_root.join(&self.config).is_file())
+        self.enabled.unwrap_or_else(|| {
+            self.resolve_config_path(repo_root)
+                .is_ok_and(|path| path.is_file())
+        })
     }
 
     pub fn effective_emit_mcp_config(&self, gov_enabled: bool) -> bool {
@@ -553,21 +570,25 @@ fn validate_source_xor_content(
     }
 }
 
-fn strip_leading_dot_slash(path: &str) -> &str {
-    let mut normalized = path;
-    while let Some(rest) = normalized.strip_prefix("./") {
-        normalized = rest;
-    }
-    normalized
-}
-
 fn normalize_sources_dir(label: &str, raw: &str) -> Result<String> {
     validate_relative_path(label, "sources_dir", raw)?;
+    if raw.contains('\\') {
+        return Err(ShieldError::Config(format!(
+            "{label}: sources_dir {raw:?} must use '/' separators"
+        )));
+    }
     let trimmed = strip_leading_dot_slash(raw).trim_end_matches('/');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "." {
         return Err(ShieldError::Config(format!(
             "{label}: sources_dir must not be empty"
         )));
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ShieldError::Config(format!(
+                "{label}: sources_dir {raw:?} contains invalid path segment {segment:?}"
+            )));
+        }
     }
     Ok(trimmed.to_owned())
 }
@@ -632,11 +653,20 @@ fn parse_sources_dir<'a>(
 
 fn compile_sources_dir_matcher(label: &str, template: &str, max_group: usize) -> Result<Regex> {
     let segments = parse_sources_dir(label, template, max_group)?;
+    let has_literal_prefix = matches!(
+        segments.first(),
+        Some(SourceDirSegment::Literal(lit)) if !lit.is_empty()
+    );
+    if !has_literal_prefix {
+        return Err(ShieldError::Config(format!(
+            "{label}: sources_dir {template:?} must start with a literal path prefix"
+        )));
+    }
     let mut rx = String::from("^");
     for seg in segments {
         match seg {
             SourceDirSegment::Literal(lit) => rx.push_str(&regex::escape(lit)),
-            SourceDirSegment::Group => rx.push_str(".+"),
+            SourceDirSegment::Group => rx.push_str("[^/]+"),
         }
     }
     rx.push_str("/.+$");
@@ -656,6 +686,9 @@ fn expand_sources_dir(template: &str, caps: &Captures<'_>) -> Option<String> {
         let close = after_open.find('}')?;
         let index: usize = after_open[..close].parse().ok()?;
         let matched = caps.get(index)?.as_str();
+        if matched.is_empty() || matched.contains('\0') {
+            return None;
+        }
         out.push_str(matched);
         rest = &after_open[close + 1..];
     }
@@ -699,6 +732,11 @@ fn validate_glob(label: &str, pattern: &str) -> Result<Glob> {
     if pattern.trim().is_empty() {
         return Err(ShieldError::Config(format!(
             "{label}: glob pattern must not be empty"
+        )));
+    }
+    if pattern.contains(['\n', '\r', '\0']) {
+        return Err(ShieldError::Config(format!(
+            "{label}: glob pattern {pattern:?} must not contain control characters"
         )));
     }
     GlobBuilder::new(pattern)

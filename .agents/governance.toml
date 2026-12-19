@@ -1,8 +1,22 @@
 schema_version = 1
 
 [[tiers]]
+name = "generated"
+patterns = [
+  "AGENTS.md",
+  "CLAUDE.md",
+  ".claude/settings.json",
+  ".mcp.json",
+  ".agents/hooks.json",
+  ".agents/mcp_config.json",
+  ".gemini/settings.json",
+]
+docs = ["AGENTS.md"]
+read_only = true
+
+[[tiers]]
 name = "agent-instructions"
-patterns = ["AGENTS.md", ".agents/AGENTS.base.md"]
+patterns = [".agents/AGENTS.base.md"]
 docs = ["AGENTS.md"]
 
 [[tiers]]
@@ -17,7 +31,7 @@ docs = ["AGENTS.md"]
 
 [[tiers]]
 name = "workflows"
-patterns = [".github/workflows/**"]
+patterns = [".github/workflows/**", ".github/release-drafter.yml"]
 docs = ["README.md"]
 
 [[tiers]]

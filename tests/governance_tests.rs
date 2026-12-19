@@ -312,14 +312,15 @@ fn test_read_only_tier_allows_get_file_and_refuses_patch_file() {
         .get_file("specs/design.md", Some(&rkey), Some(7200))
         .unwrap();
     assert!(view.contains("spec content"));
-    let ekey = extract_key(&view, EDIT_PREFIX);
+    assert!(view.contains("Read-only file:"));
+    assert!(!view.contains(EDIT_PREFIX));
 
     let err = gate
         .patch_file(
             "specs/design.md",
             "spec content",
             "mutated",
-            Some(&ekey),
+            None,
             Some(7200),
         )
         .unwrap_err()
@@ -1020,8 +1021,8 @@ fn test_mcp_gate_error_returns_refused_without_crashing() {
     ];
 
     let (responses, flushes) = run_mcp(&gate, &requests);
-    assert_eq!(responses.len(), 8);
-    assert_eq!(flushes, 8);
+    assert_eq!(responses.len(), 9);
+    assert_eq!(flushes, 9);
 
     // Missing EditKey -> isError: true with REFUSED: prefix.
     assert_eq!(responses[0]["id"], 1);
@@ -1035,29 +1036,33 @@ fn test_mcp_gate_error_returns_refused_without_crashing() {
     assert_eq!(responses[1]["id"], Value::Null);
     assert_eq!(responses[1]["error"]["code"], -32700);
 
-    // Non-object JSON and missing-method notification are ignored; missing-method with id: null -> -32600.
+    // Non-object JSON -> -32600 with id null.
     assert_eq!(responses[2]["id"], Value::Null);
     assert_eq!(responses[2]["error"]["code"], -32600);
 
+    // Missing-method with id: null -> -32600 (missing-method notification without id is ignored).
+    assert_eq!(responses[3]["id"], Value::Null);
+    assert_eq!(responses[3]["error"]["code"], -32600);
+
     // Unknown method -> -32601 preserving string id.
-    assert_eq!(responses[3]["id"], "bad-method");
-    assert_eq!(responses[3]["error"]["code"], -32601);
+    assert_eq!(responses[4]["id"], "bad-method");
+    assert_eq!(responses[4]["error"]["code"], -32601);
 
     // Unknown tool -> -32602.
-    assert_eq!(responses[4]["id"], 2);
-    assert_eq!(responses[4]["error"]["code"], -32602);
-
-    // Missing required arg -> -32602.
-    assert_eq!(responses[5]["id"], 3);
+    assert_eq!(responses[5]["id"], 2);
     assert_eq!(responses[5]["error"]["code"], -32602);
 
-    // Wrong-typed optional arg -> -32602.
-    assert_eq!(responses[6]["id"], 4);
+    // Missing required arg -> -32602.
+    assert_eq!(responses[6]["id"], 3);
     assert_eq!(responses[6]["error"]["code"], -32602);
 
+    // Wrong-typed optional arg -> -32602.
+    assert_eq!(responses[7]["id"], 4);
+    assert_eq!(responses[7]["error"]["code"], -32602);
+
     // Server stays alive and responds to subsequent ping.
-    assert_eq!(responses[7]["id"], "alive");
-    assert_eq!(responses[7]["result"], json!({}));
+    assert_eq!(responses[8]["id"], "alive");
+    assert_eq!(responses[8]["result"], json!({}));
 }
 
 fn source_rules_config() -> GovernanceConfig {
@@ -1669,5 +1674,149 @@ fn test_source_rules_via_mcp_stdio() {
     assert_eq!(
         std::fs::read_to_string(repo.join("reference/mcp.md")).unwrap(),
         "use 2026.2\n"
+    );
+}
+
+#[test]
+fn test_source_rules_symlinks_binary_split_patch_and_content_invalidation() {
+    let (_scratch, repo, _outside) = setup_source_rules_repo();
+    write_file(&repo.join("reference/split.md"), "intro\nsee 2026.X\n");
+
+    // Add a binary (non-UTF-8) asset inside docs/release/2026.2/ -> must not deadlock patch_file.
+    std::fs::write(
+        repo.join("docs/release/2026.2/diagram.png"),
+        [0x89, b'P', b'N', b'G', 0x00, 0xFF, 0xFE],
+    )
+    .unwrap();
+
+    // Add an in-repo symlink inside docs/release/2026.2/ pointing to shared/extra.md outside sources_dir.
+    write_file(&repo.join("shared/extra.md"), "shared source details\n");
+    #[cfg(unix)]
+    symlink(
+        repo.join("shared/extra.md"),
+        repo.join("docs/release/2026.2/linked.md"),
+    )
+    .unwrap();
+
+    let gate = GovernanceGate::with_identity(
+        repo.clone(),
+        source_rules_config(),
+        "0011223344556677".to_owned(),
+        "b10c".to_owned(),
+        3600,
+    )
+    .unwrap();
+
+    let rkey = extract_key(
+        &gate.get_docs("reference", Some(7200)).unwrap(),
+        RECEIPT_PREFIX,
+    );
+    let ekey = extract_key(
+        &gate
+            .get_file("reference/split.md", Some(&rkey), Some(7200))
+            .unwrap(),
+        EDIT_PREFIX,
+    );
+
+    // Split-patch editing ".X" -> ".2" on line "see 2026.X" must still trigger source_rules for 2026.2!
+    let err = gate
+        .patch_file("reference/split.md", ".X", ".2", Some(&ekey), Some(7200))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("docs/release/2026.2/c.md"), "err: {err}");
+    assert!(
+        !err.contains("diagram.png"),
+        "binary asset should be skipped: {err}"
+    );
+    assert!(err.contains("no ReceiptKey is needed"), "err: {err}");
+    #[cfg(unix)]
+    assert!(err.contains("shared/extra.md"), "err: {err}");
+
+    // Read text source and symlinked source via get_file without ReceiptKey.
+    gate.get_file("docs/release/2026.2/c.md", None, Some(7200))
+        .unwrap();
+    #[cfg(unix)]
+    gate.get_file("docs/release/2026.2/linked.md", None, Some(7200))
+        .unwrap();
+
+    // Modifying a read source file on disk invalidates the cached read.
+    write_file(
+        &repo.join("docs/release/2026.2/c.md"),
+        "updated release 2026.2 c\n",
+    );
+    let stale_err = gate
+        .patch_file("reference/split.md", ".X", ".2", Some(&ekey), Some(7200))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        stale_err.contains("docs/release/2026.2/c.md"),
+        "expected modified source to require re-read: {stale_err}"
+    );
+
+    // Re-reading updated source unblocks the split patch!
+    gate.get_file("docs/release/2026.2/c.md", None, Some(7200))
+        .unwrap();
+    let ok = gate
+        .patch_file("reference/split.md", ".X", ".2", Some(&ekey), Some(7200))
+        .unwrap();
+    assert!(ok.contains("wrote reference/split.md"));
+}
+
+#[test]
+fn test_non_utf8_doc_locate_dot_find_dot_slash_and_mcp_metadata() {
+    let (_scratch, repo, _outside) = setup_repo();
+    let gate = gate_with_id(&repo, "0011223344556677", "cafe", 3600);
+
+    // locate with under="." searches repo root; find_files strips leading "./".
+    assert_eq!(gate.locate("line1", ".").unwrap(), vec!["src/a.txt"]);
+    assert_eq!(
+        gate.find_files("./src/*.txt").unwrap(),
+        vec!["src/a.txt", "src/b.txt"]
+    );
+
+    // MCP initialize negotiates protocolVersion and tools/list exposes tier enum + annotations.
+    let (res, _) = run_mcp(
+        &gate,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "9999-01-01" }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(res[0]["result"]["protocolVersion"], "2025-03-26");
+    let tools = res[1]["result"]["tools"].as_array().unwrap();
+    let get_docs_tool = tools.iter().find(|t| t["name"] == "get_docs").unwrap();
+    assert_eq!(get_docs_tool["annotations"]["readOnlyHint"], true);
+    let tier_enum = get_docs_tool["inputSchema"]["properties"]["tier"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(tier_enum.iter().any(|v| v == "code"));
+
+    // Non-UTF-8 governing doc opens gate consistently across get_docs, get_file, and patch_file.
+    std::fs::write(repo.join("docs/rules.md"), [0xFF, 0xFE, 0x00]).unwrap();
+    assert!(
+        gate.get_docs("code", Some(7200))
+            .unwrap()
+            .contains("gate is OPEN")
+    );
+    assert!(
+        gate.get_file("src/a.txt", None, Some(7200))
+            .unwrap()
+            .contains("gate OPEN")
+    );
+    assert!(
+        gate.patch_file("src/a.txt", "line2", "fixed", None, Some(7200))
+            .unwrap()
+            .contains("gate OPEN")
     );
 }

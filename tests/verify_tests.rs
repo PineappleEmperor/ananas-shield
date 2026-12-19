@@ -17,6 +17,8 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(dir)
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Test User")
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "Test User")
@@ -256,8 +258,7 @@ harnesses = ["claude"]
     let upper = run_review_stamp(&repo_dir, Some("PASS"), None, "humanizer").unwrap();
     assert_eq!(upper.verdict, "pass");
 
-    let defaulted = run_review_stamp(&repo_dir, None, None, "humanizer").unwrap();
-    assert_eq!(defaulted.verdict, "pass");
+    assert!(run_review_stamp(&repo_dir, None, None, "humanizer").is_err());
 
     assert!(run_review_stamp(&repo_dir, Some("maybe"), None, "humanizer").is_err());
     assert!(run_review_stamp(&repo_dir, Some("pass"), None, "   ").is_err());
@@ -388,4 +389,47 @@ commands = ["true"]
     let disk_review: ReviewStamp =
         serde_json::from_str(&std::fs::read_to_string(&fallback_review).unwrap()).unwrap();
     assert_eq!(disk_review, review_stamp);
+}
+
+#[test]
+fn test_verify_post_command_dirty_malformed_verdict_and_cli_binary() {
+    let shield_toml = r#"
+schema_version = 1
+harnesses = ["claude"]
+
+[verify]
+commands = ["echo dirtied >> src/app.txt"]
+"#;
+    let (scratch, repo_dir) = init_repo_with_shield(shield_toml);
+
+    // Verify command that dirties a tracked file must fail when !allow_dirty.
+    let err = run_verify(&repo_dir, None, false).unwrap_err();
+    assert!(
+        err.to_string().contains("dirty"),
+        "expected post-command dirty error, got: {err}"
+    );
+    run_git(&repo_dir, &["checkout", "--", "src/app.txt"]);
+
+    // Malformed TREE_SHA (truncated) and malformed VERDICT lines must be rejected.
+    let bad_tree = scratch.path().join("bad-tree.txt");
+    write_file(&bad_tree, "VERDICT: pass\nTREE_SHA: deadbeef\n");
+    assert!(run_review_stamp(&repo_dir, None, Some(&bad_tree), "humanizer").is_err());
+
+    let bad_verdict = scratch.path().join("bad-verdict.txt");
+    write_file(&bad_verdict, "VERDICT: maybe\n");
+    assert!(run_review_stamp(&repo_dir, None, Some(&bad_verdict), "humanizer").is_err());
+
+    // End-to-end binary CLI checks: --version succeeds, review-stamp without verdict fails.
+    let bin = env!("CARGO_BIN_EXE_ananas-shield");
+    let ver_out = ProcessCommand::new(bin).arg("--version").output().unwrap();
+    assert!(ver_out.status.success());
+    let ver_str = String::from_utf8(ver_out.stdout).unwrap();
+    assert!(ver_str.contains("ananas-shield"));
+
+    let missing_verdict = ProcessCommand::new(bin)
+        .args(["review-stamp", "--root"])
+        .arg(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(!missing_verdict.status.success());
 }
