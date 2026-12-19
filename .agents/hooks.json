@@ -1,0 +1,43 @@
+{
+  "ananas-shield": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook no_stash --harness antigravity",
+            "type": "command"
+          },
+          {
+            "command": "ananas-shield hook no_noverify --harness antigravity",
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command"
+      },
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook verify_gate --harness antigravity",
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command|call_mcp_tool"
+      },
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook governed_write --harness antigravity",
+            "type": "command"
+          }
+        ],
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "ananas-shield hook stop_verify --harness antigravity",
+        "type": "command"
+      }
+    ]
+  }
+}

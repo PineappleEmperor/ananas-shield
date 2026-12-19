@@ -1,0 +1,76 @@
+{
+  "context": {
+    "fileName": [
+      "AGENTS.md",
+      "GEMINI.md"
+    ]
+  },
+  "hooks": {
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook stop_verify --harness gemini",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook governed_err --harness gemini",
+            "type": "command"
+          }
+        ],
+        "matcher": "write_file|replace"
+      }
+    ],
+    "BeforeTool": [
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook no_stash --harness gemini",
+            "type": "command"
+          },
+          {
+            "command": "ananas-shield hook no_noverify --harness gemini",
+            "type": "command"
+          },
+          {
+            "command": "ananas-shield hook verify_gate --harness gemini",
+            "type": "command"
+          }
+        ],
+        "matcher": "run_shell_command"
+      },
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook verify_gate --harness gemini",
+            "type": "command"
+          }
+        ],
+        "matcher": "mcp_git-gate_push"
+      },
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook governed_write --harness gemini",
+            "type": "command"
+          }
+        ],
+        "matcher": "write_file|replace"
+      }
+    ]
+  },
+  "mcpServers": {
+    "governance": {
+      "args": [
+        "governance-mcp"
+      ],
+      "command": "ananas-shield"
+    }
+  }
+}

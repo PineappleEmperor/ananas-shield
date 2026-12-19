@@ -1,0 +1,26 @@
+schema_version = 1
+
+[[tiers]]
+name = "agent-instructions"
+patterns = ["AGENTS.md", ".agents/AGENTS.base.md"]
+docs = ["AGENTS.md"]
+
+[[tiers]]
+name = "readme"
+patterns = ["README.md"]
+docs = ["README.md"]
+
+[[tiers]]
+name = "shield-config"
+patterns = [".agents/shield.toml", ".agents/governance.toml"]
+docs = ["AGENTS.md"]
+
+[[tiers]]
+name = "workflows"
+patterns = [".github/workflows/**"]
+docs = ["README.md"]
+
+[[tiers]]
+name = "rust-source"
+patterns = ["src/**"]
+docs = ["AGENTS.md"]

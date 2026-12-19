@@ -1,0 +1,28 @@
+schema_version = 1
+harnesses = ["claude", "gemini", "antigravity"]
+
+[instructions]
+source = ".agents/AGENTS.base.md"
+
+[hooks]
+no_stash = true
+no_noverify = true
+verify_gate = true
+stop_verify = true
+governed_write = true
+governed_err = true
+
+[verify]
+base_branch = "main"
+commands = [
+  "cargo fmt --all --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  "cargo run -- sync --check",
+]
+prose_gate = true
+
+[governance]
+enabled = true
+config = ".agents/governance.toml"
+emit_mcp_config = true

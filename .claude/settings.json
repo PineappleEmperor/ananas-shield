@@ -1,0 +1,62 @@
+{
+  "hooks": {
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook governed_err --harness claude",
+            "type": "command"
+          }
+        ],
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook no_stash --harness claude",
+            "type": "command"
+          },
+          {
+            "command": "ananas-shield hook no_noverify --harness claude",
+            "type": "command"
+          },
+          {
+            "command": "ananas-shield hook verify_gate --harness claude",
+            "type": "command"
+          }
+        ],
+        "matcher": "Bash"
+      },
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook verify_gate --harness claude",
+            "type": "command"
+          }
+        ],
+        "matcher": "mcp__git-gate__push"
+      },
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook governed_write --harness claude",
+            "type": "command"
+          }
+        ],
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit"
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "ananas-shield hook stop_verify --harness claude",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

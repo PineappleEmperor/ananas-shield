@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "governance": {
+      "args": [
+        "governance-mcp"
+      ],
+      "command": "ananas-shield"
+    }
+  }
+}
