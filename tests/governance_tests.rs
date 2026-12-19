@@ -1,10 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::{self, Cursor, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use ananas_shield::config::GovernanceConfig;
+use ananas_shield::governance::mcp::serve_stdio;
 use ananas_shield::governance::{EDIT_PREFIX, GovernanceGate, RECEIPT_PREFIX};
+use serde_json::{Value, json};
 
 fn scratch_tempdir() -> tempfile::TempDir {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
@@ -598,4 +601,420 @@ fn test_find_files_matches_glob_and_blocks_escapes() {
 
     let found = gate.find_files("src/**/*.rs").unwrap();
     assert_eq!(found, vec!["src/nested/mod.rs"]);
+}
+
+struct FlushTrackingWriter {
+    buf: Vec<u8>,
+    flushes: usize,
+}
+
+impl FlushTrackingWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            flushes: 0,
+        }
+    }
+
+    fn lines(&self) -> Vec<Value> {
+        let text = std::str::from_utf8(&self.buf).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect()
+    }
+}
+
+impl Write for FlushTrackingWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        Ok(())
+    }
+}
+
+fn run_mcp(gate: &GovernanceGate, requests: &[String]) -> (Vec<Value>, usize) {
+    let input = requests.join("\n") + "\n";
+    let mut writer = FlushTrackingWriter::new();
+    serve_stdio(gate, Cursor::new(input.as_bytes()), &mut writer).unwrap();
+    let flushes = writer.flushes;
+    (writer.lines(), flushes)
+}
+
+#[test]
+fn test_mcp_initialize_and_tools_list() {
+    let (_scratch, repo, _outside) = setup_repo();
+    let gate = gate_with_id(&repo, "0011223344556677", "abcd", 3600);
+
+    let requests = vec![
+        String::new(),
+        "   \t  ".to_owned(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {}
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/custom",
+            "params": { "foo": "bar" }
+        })
+        .to_string(),
+        "   ".to_owned(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "ping-1",
+            "method": "ping"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list"
+        })
+        .to_string(),
+    ];
+
+    let (responses, flushes) = run_mcp(&gate, &requests);
+    assert_eq!(responses.len(), 4);
+    assert_eq!(flushes, 4, "must flush after every JSON-RPC response line");
+
+    // initialize echoes client protocolVersion when non-empty.
+    assert_eq!(responses[0]["jsonrpc"], "2.0");
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "governance");
+    assert_eq!(
+        responses[0]["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(responses[0]["result"]["capabilities"]["tools"].is_object());
+
+    // initialize defaults protocolVersion to 2025-03-26 when omitted.
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["result"]["protocolVersion"], "2025-03-26");
+
+    // ping preserves string id.
+    assert_eq!(responses[2]["id"], "ping-1");
+    assert_eq!(responses[2]["result"], json!({}));
+
+    // tools/list returns exact 5 tools and exact parameter names.
+    assert_eq!(responses[3]["id"], 3);
+    let tools = responses[3]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+
+    let tool_spec = |name: &str| -> (Vec<String>, Vec<String>) {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"));
+        let schema = &tool["inputSchema"];
+        let mut props: Vec<String> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        props.sort();
+        let mut req: Vec<String> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        req.sort();
+        (props, req)
+    };
+
+    assert_eq!(
+        tool_spec("get_docs"),
+        (vec!["tier".to_owned()], vec!["tier".to_owned()])
+    );
+    assert_eq!(
+        tool_spec("get_file"),
+        (
+            vec!["ReceiptKey".to_owned(), "path".to_owned()],
+            vec!["path".to_owned()]
+        )
+    );
+    assert_eq!(
+        tool_spec("patch_file"),
+        (
+            vec![
+                "EditKey".to_owned(),
+                "new_string".to_owned(),
+                "old_string".to_owned(),
+                "path".to_owned(),
+            ],
+            vec![
+                "new_string".to_owned(),
+                "old_string".to_owned(),
+                "path".to_owned(),
+            ]
+        )
+    );
+    assert_eq!(
+        tool_spec("locate"),
+        (
+            vec!["pattern".to_owned(), "under".to_owned()],
+            vec!["pattern".to_owned()]
+        )
+    );
+    assert_eq!(
+        tool_spec("find_files"),
+        (vec!["glob".to_owned()], vec!["glob".to_owned()])
+    );
+}
+
+#[test]
+fn test_mcp_full_governed_edit_roundtrip() {
+    let (_scratch, repo, _outside) = setup_repo();
+    let gate = gate_with_id(&repo, "0011223344556677", "cafe", 3600);
+
+    let (docs_res, _) = run_mcp(
+        &gate,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_docs",
+                "arguments": { "tier": "code" }
+            }
+        })
+        .to_string()],
+    );
+    let docs_text = docs_res[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let receipt_key = extract_key(docs_text, RECEIPT_PREFIX);
+
+    let (file_res, _) = run_mcp(
+        &gate,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_file",
+                "arguments": {
+                    "path": "src/a.txt",
+                    "ReceiptKey": receipt_key
+                }
+            }
+        })
+        .to_string()],
+    );
+    let file_text = file_res[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let edit_key = extract_key(file_text, EDIT_PREFIX);
+
+    let (patch_res, _) = run_mcp(
+        &gate,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": {
+                    "path": "src/a.txt",
+                    "old_string": "line2",
+                    "new_string": "lineMCP",
+                    "EditKey": edit_key
+                }
+            }
+        })
+        .to_string()],
+    );
+    let patch_text = patch_res[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(patch_res[0]["result"].get("isError").is_none());
+    assert!(patch_text.contains("wrote src/a.txt"));
+    assert!(patch_text.contains("-line2"));
+    assert!(patch_text.contains("+lineMCP"));
+    assert!(
+        std::fs::read_to_string(repo.join("src/a.txt"))
+            .unwrap()
+            .contains("lineMCP")
+    );
+
+    let (search_res, flushes) = run_mcp(
+        &gate,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "locate",
+                    "arguments": { "pattern": "lineMCP", "under": "src" }
+                }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "locate",
+                    "arguments": { "pattern": "does_not_exist_anywhere" }
+                }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "find_files",
+                    "arguments": { "glob": "src/*.txt" }
+                }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "find_files",
+                    "arguments": { "glob": "src/*.zzz" }
+                }
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(flushes, 4);
+    assert_eq!(search_res[0]["result"]["content"][0]["text"], "src/a.txt");
+    assert_eq!(
+        search_res[1]["result"]["content"][0]["text"],
+        "no file matches; that is not evidence of anything"
+    );
+    assert_eq!(
+        search_res[2]["result"]["content"][0]["text"],
+        "src/a.txt\nsrc/b.txt"
+    );
+    assert_eq!(
+        search_res[3]["result"]["content"][0]["text"],
+        "no file matches"
+    );
+}
+
+#[test]
+fn test_mcp_gate_error_returns_refused_without_crashing() {
+    let (_scratch, repo, _outside) = setup_repo();
+    let gate = gate_with_id(&repo, "0011223344556677", "dead", 3600);
+
+    let requests = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "patch_file",
+                "arguments": {
+                    "path": "src/a.txt",
+                    "old_string": "line2",
+                    "new_string": "nope"
+                }
+            }
+        })
+        .to_string(),
+        "{not valid json".to_owned(),
+        "[1, 2, 3]".to_owned(),
+        json!({ "jsonrpc": "2.0", "id": null }).to_string(),
+        json!({ "jsonrpc": "2.0" }).to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "bad-method",
+            "method": "unknown/method"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "no_such_tool", "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_file", "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "get_file", "arguments": { "path": "src/a.txt", "ReceiptKey": 123 } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "alive",
+            "method": "ping"
+        })
+        .to_string(),
+    ];
+
+    let (responses, flushes) = run_mcp(&gate, &requests);
+    assert_eq!(responses.len(), 8);
+    assert_eq!(flushes, 8);
+
+    // Missing EditKey -> isError: true with REFUSED: prefix.
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["isError"], true);
+    let refused_text = responses[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(refused_text.starts_with("REFUSED: "));
+
+    // Invalid JSON -> -32700 with id null.
+    assert_eq!(responses[1]["id"], Value::Null);
+    assert_eq!(responses[1]["error"]["code"], -32700);
+
+    // Non-object JSON and missing-method notification are ignored; missing-method with id: null -> -32600.
+    assert_eq!(responses[2]["id"], Value::Null);
+    assert_eq!(responses[2]["error"]["code"], -32600);
+
+    // Unknown method -> -32601 preserving string id.
+    assert_eq!(responses[3]["id"], "bad-method");
+    assert_eq!(responses[3]["error"]["code"], -32601);
+
+    // Unknown tool -> -32602.
+    assert_eq!(responses[4]["id"], 2);
+    assert_eq!(responses[4]["error"]["code"], -32602);
+
+    // Missing required arg -> -32602.
+    assert_eq!(responses[5]["id"], 3);
+    assert_eq!(responses[5]["error"]["code"], -32602);
+
+    // Wrong-typed optional arg -> -32602.
+    assert_eq!(responses[6]["id"], 4);
+    assert_eq!(responses[6]["error"]["code"], -32602);
+
+    // Server stays alive and responds to subsequent ping.
+    assert_eq!(responses[7]["id"], "alive");
+    assert_eq!(responses[7]["result"], json!({}));
 }

@@ -74,9 +74,7 @@ pub fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-        Command::GovernanceMcp { .. } => {
-            Err(ShieldError::NotImplemented("governance-mcp".to_owned()))
-        }
+        Command::GovernanceMcp { root } => governance::mcp::run_governance_mcp(root.as_deref()),
     }
 }
 
