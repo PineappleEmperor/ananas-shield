@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod git;
 pub mod sync;
+pub mod verify;
 
 use std::path::PathBuf;
 
@@ -29,8 +30,47 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Hook { .. } => Err(ShieldError::NotImplemented("hook".to_owned())),
-        Command::Verify { .. } => Err(ShieldError::NotImplemented("verify".to_owned())),
-        Command::ReviewStamp { .. } => Err(ShieldError::NotImplemented("review-stamp".to_owned())),
+        Command::Verify {
+            base,
+            allow_dirty,
+            root,
+        } => {
+            let repo_root = resolve_repo_root(root)?;
+            let stamp = verify::run_verify(&repo_root, base.as_deref(), allow_dirty)?;
+            if stamp.prose_gate_enabled && stamp.prose_changed {
+                println!(
+                    "verified tree {} (review-stamp required for {} prose file(s): {})",
+                    stamp.tree_sha,
+                    stamp.prose_files.len(),
+                    stamp.prose_files.join(", ")
+                );
+            } else {
+                println!(
+                    "verified tree {} (review-stamp not required)",
+                    stamp.tree_sha
+                );
+            }
+            Ok(())
+        }
+        Command::ReviewStamp {
+            verdict,
+            verdict_file,
+            reviewer,
+            root,
+        } => {
+            let repo_root = resolve_repo_root(root)?;
+            let stamp = verify::run_review_stamp(
+                &repo_root,
+                verdict.as_deref(),
+                verdict_file.as_deref(),
+                &reviewer,
+            )?;
+            println!(
+                "recorded review-stamp {} for tree {} (reviewer: {})",
+                stamp.verdict, stamp.tree_sha, stamp.reviewer
+            );
+            Ok(())
+        }
         Command::GovernanceMcp { .. } => {
             Err(ShieldError::NotImplemented("governance-mcp".to_owned()))
         }
