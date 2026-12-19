@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod git;
+pub mod governance;
 pub mod hook;
 pub mod shell;
 pub mod sync;
