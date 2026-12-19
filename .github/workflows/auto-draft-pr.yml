@@ -1,0 +1,14 @@
+name: Draft PR
+
+on:
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    uses: PineappleEmperor/release-flow/.github/workflows/auto-draft-pr.yml@5adc8b70597709d59e388266c2b9023b8e421d18 # v1.2.1
+    secrets:
+      release-token: ${{ secrets.RELEASE_TOKEN }}

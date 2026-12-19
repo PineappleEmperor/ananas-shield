@@ -1,0 +1,15 @@
+name: Release Drafter
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release:
+    uses: PineappleEmperor/release-flow/.github/workflows/release-drafter.yml@5adc8b70597709d59e388266c2b9023b8e421d18 # v1.2.1

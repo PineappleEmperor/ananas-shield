@@ -1,0 +1,13 @@
+name: Lint PR
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  lint:
+    permissions:
+      pull-requests: read
+    uses: PineappleEmperor/release-flow/.github/workflows/lint-pr.yml@5adc8b70597709d59e388266c2b9023b8e421d18 # v1.2.1
