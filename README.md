@@ -1,8 +1,8 @@
 # ananas-shield
 
-Single static Rust (`x86_64-unknown-linux-musl`) binary providing cross-harness agent guardrails and read-before-edit governance for **Claude Code**, **Gemini CLI**, and **Antigravity**.
+Single static Rust (`x86_64-unknown-linux-musl`) binary providing cross-harness agent guardrails and read-before-edit governance for Claude Code, Gemini CLI, and Antigravity.
 
-## Ownership Boundaries
+## Ownership boundaries
 
 `ananas-shield` owns the repo-agnostic agent-harness layer:
 
@@ -13,47 +13,67 @@ Single static Rust (`x86_64-unknown-linux-musl`) binary providing cross-harness 
 
 Sibling repositories own everything outside that layer:
 
-- **`release-flow`**: `.githooks/commit-msg` and reusable PR/release workflows (`pr-checks`, `lint-pr`, `auto-draft-pr`, `release-drafter`).
-- **`ha-integration-ci`**: Home Assistant validation/audit/release workflows, `prek` CI, and `.githooks/pre-commit`.
-- **`git-gate`**: GitHub access boundary (`push`, `pr_write`, `pr_merge`, handover rules).
-- **`baton`**: Dashboard, sandbox enforcement (including `sbx`), trust gate, `baton-hook`, worktree lifecycle, and plan watching (`docs/plans/**/*.md`).
-- **`ha-skills`**: Home Assistant-specific skills, references, and rules.
+- `release-flow`: `.githooks/commit-msg` and reusable PR/release workflows (`pr-checks`, `lint-pr`, `auto-draft-pr`, `release-drafter`).
+- `ha-integration-ci`: Home Assistant validation/audit/release workflows, `prek` CI, and `.githooks/pre-commit`.
+- `git-gate`: GitHub access boundary (`push`, `pr_write`, `pr_merge`, handover rules).
+- `baton`: Dashboard, sandbox enforcement (including `sbx`), trust gate, `baton-hook`, worktree lifecycle, and plan watching (`docs/plans/**/*.md`).
+- `ha-skills`: Home Assistant-specific skills, references, and rules.
 
 Python AST function slicing (`get_function`) is out of scope for v1 so `governance-mcp` stays language-agnostic.
 
+## Installation
+
+Download `ananas-shield-x86_64-unknown-linux-musl` and `SHA256SUMS` from a GitHub Release, verify the checksum, and place the binary on `PATH`:
+
+```bash
+sha256sum -c SHA256SUMS
+install -m 0755 ananas-shield-x86_64-unknown-linux-musl ~/.local/bin/ananas-shield
+```
+
+Or install from a local checkout:
+
+```bash
+cargo install --path . --root ~/.local --locked
+```
+
 ## Subcommands
 
-- `ananas-shield sync [--check] [--root <dir>]` — Renders and structurally merges managed harness files from `.agents/shield.toml`. Preserves unrelated keys, hooks, and MCP servers in existing JSON files; `--check` reports drift without writing.
-- `ananas-shield hook <guard> [--harness <claude|gemini|antigravity>]` — Reads hook JSON on stdin and enforces `no_stash`, `no_noverify`, `verify_gate`, `stop_verify`, `governed_write`, `governed_err`, or `session_start`. Auto-detects the harness when `--harness` is omitted.
-- `ananas-shield verify [--base <ref>] [--allow-dirty] [--root <dir>]` — Runs `[verify].commands`, checks changed paths against `[verify].prose_paths`, and writes `verify/<tree_sha>.json` atomically. Refuses uncommitted tracked changes unless `--allow-dirty` is passed.
-- `ananas-shield review-stamp (--verdict <pass|fail> | --verdict-file <path>) [--reviewer <name>] [--root <dir>]` — Records `review/<tree_sha>.json` bound to `HEAD^{tree}` (default reviewer: `humanizer`).
-- `ananas-shield governance-mcp [--root <dir>]` — Runs the stdio JSON-RPC 2.0 MCP server exposing `get_docs`, `get_file`, `patch_file`, `locate`, and `find_files`. Supports `GOVERNANCE_ROOT` and `GOVERNANCE_ROTATION_SECONDS` environment overrides.
+- `ananas-shield --version`: Prints the binary version.
+- `ananas-shield sync [--check] [--root <dir>]`: Renders and structurally merges managed harness files from `.agents/shield.toml`. Preserves unrelated keys, hooks, and MCP servers in existing JSON files; `--check` reports drift without writing.
+- `ananas-shield hook <guard> [--harness <claude|gemini|antigravity>]`: Reads hook JSON on stdin and enforces `no_stash`, `no_noverify`, `verify_gate`, `stop_verify`, `governed_write`, `governed_err`, or `session_start`. Auto-detects the harness when `--harness` is omitted.
+- `ananas-shield verify [--base <ref>] [--allow-dirty] [--root <dir>]`: Runs `[verify].commands`, checks changed paths against `[verify].prose_paths`, and writes `verify/<tree_sha>.json` atomically. Refuses uncommitted tracked changes unless `--allow-dirty` is passed (dirty stamps are not accepted by `verify_gate` or `stop_verify`).
+- `ananas-shield review-stamp (--verdict <pass|fail> | --verdict-file <path>) [--reviewer <name>] [--root <dir>]`: Records `review/<tree_sha>.json` bound to `HEAD^{tree}` (default reviewer: `humanizer`). `--verdict-file` reads a `VERDICT: pass|fail` line and optional `TREE_SHA:` line.
+- `ananas-shield governance-mcp [--root <dir>]`: Runs the stdio JSON-RPC 2.0 MCP server exposing `get_docs`, `get_file`, `patch_file`, `locate`, and `find_files`. Supports `GOVERNANCE_ROOT` and `GOVERNANCE_ROTATION_SECONDS` environment overrides.
 
 ## Configuration
 
 ### `.agents/shield.toml`
 
-Unknown fields are rejected. Key sections (all `schema_version = 1`):
+Requires top-level `schema_version = 1`. Unknown fields are rejected. Sections:
 
-- `harnesses` — Subset of `["claude", "gemini", "antigravity"]`.
-- `[instructions]` — Exactly one of `source` (repo-relative path) or inline `content`, emitted to `AGENTS.md` and imported via `@AGENTS.md` in `CLAUDE.md` (with optional `claude_extra`).
-- `[hooks]` — Boolean toggles `no_stash`, `no_noverify`, `verify_gate`, `stop_verify`, `governed_write`, `governed_err`, plus optional `session_start_compact` (omitting it emits no `SessionStart` hook).
-- `[verify]` — `base_branch` (default `"main"`), `commands`, `prose_gate` (default `true`), and `prose_paths` (default `["*.md", "**/*.md", "docs/**"]`).
-- `[governance]` — `enabled` (defaults to whether `config` exists), `config` (default `".agents/governance.toml"`), and `emit_mcp_config`.
-- `[worktree]` — Optional `include` entries emitted to `.worktreeinclude` only when non-empty.
-- `[[rules]]` — Scoped rules (`id`, `trigger` in `glob | always_on | model_decision | manual`, `paths`, `description`, `source` or `content`) compiled to `.claude/rules/<id>.md` (`glob`, `always_on`) and `.agents/rules/<id>.md` (all triggers).
+- `harnesses`: Non-empty subset of `["claude", "gemini", "antigravity"]`.
+- `[instructions]`: Exactly one of `source` (repo-relative path) or inline `content`, emitted to `AGENTS.md` and (when `"claude"` is in `harnesses`) imported via `@AGENTS.md` in `CLAUDE.md` (with optional `claude_extra`).
+- `[hooks]`: Boolean toggles `no_stash`, `no_noverify`, `verify_gate`, `stop_verify` (each defaults to `true`), `governed_write`, `governed_err` (each defaults to effective `governance.enabled`; `governed_err` is emitted for Claude and Gemini only), plus optional `session_start_compact` (omitting it emits no `SessionStart` hook).
+- `[verify]`: `base_branch` (default `"main"`), `commands`, `prose_gate` (default `true`), and `prose_paths` (default `["*.md", "**/*.md", "docs/**"]`).
+- `[governance]`: `enabled` (defaults to whether `config` exists), `config` (repo-relative path, default `".agents/governance.toml"`), and `emit_mcp_config` (defaults to effective `governance.enabled`).
+- `[worktree]`: Optional `include` entries emitted to `.worktreeinclude` only when non-empty.
+- `[[rules]]`: Scoped rules (`id`, `trigger` in `glob | always_on | model_decision | manual`, `paths`, `description`, `source` or `content`) compiled to `.claude/rules/<id>.md` (`glob`, `always_on`) and `.agents/rules/<id>.md` (all triggers).
 
 ### `.agents/governance.toml`
 
-Defines `schema_version = 1`, optional `rotation_seconds` (default `3600`), and ordered `[[tiers]]` (`name`, `patterns`, `docs`, optional `read_only = false`). Tiers match normalized repo-relative POSIX paths using `globset` with first-match-wins precedence. Calling `get_docs` yields a rotating `ReceiptKey` for `get_file`, which yields an `EditKey` for `patch_file`.
+Requires top-level `schema_version = 1`, with optional `rotation_seconds` (default `3600`), ordered `[[tiers]]` (`name`, `patterns`, `docs`, optional `read_only = false`), and optional `[[source_rules]]`.
 
-## `sbx` and gVisor Compatibility
+- Tiers match normalized repo-relative POSIX paths using `globset` with first-match-wins precedence. Calling `get_docs` yields a rotating `ReceiptKey` for `get_file`, which yields an `EditKey` for writable tiers on `patch_file`.
+- Source rules (`[[source_rules]]`) define `tiers` (non-empty list of declared tier names), `pattern` (regular expression matched against modified lines and replacement strings in `patch_file`), and `sources_dir` (repo-relative directory template starting with a literal prefix, optionally referencing regex captures `{1}..{N}`).
+- Files under a matched `sources_dir` that are untiered or in a `read_only = true` tier can be read via `get_file` without a `ReceiptKey`, and are tracked by rotation bucket and content hash. `patch_file` refuses edits until all matching UTF-8 source files in the directory have been read. To block direct edits to source directories via `governed_write`, also place them in a `read_only = true` tier.
 
-- Builds as a single static `x86_64-unknown-linux-musl` binary with zero Python or runtime dependencies.
+## `sbx` and gVisor compatibility
+
+- Builds as a single static `x86_64-unknown-linux-musl` binary with no Python or external runtime dependencies.
 - Generated hook entries invoke `ananas-shield hook <guard> --harness <name>` directly without `bash -c` or hardcoded host paths, so configs work unchanged in host checkouts and `/home/baton-run/chats/...` worktrees.
 - Hook handlers resolve repository root from stdin `cwd` first (required by Antigravity, which launches hooks from `.agents/`).
 - Verification and review stamps write to `<git-common-dir>/agent-state/{verify,review}/<tree_sha>.json`, staying invisible to `git status` and safe across concurrent worktrees. If `.git/` is read-only (as in Antigravity's sandbox), storage falls back to `<worktree>/.tmp/agent-state/`. Each stamp directory retains at most 32 entries.
-- Inside `sbx`, `governance-mcp` runs as an in-VM discipline guardrail (anti-mistake T1), not a host L4 security boundary.
+- Inside `sbx`, `governance-mcp` is an in-VM discipline guardrail against agent mistakes, not a host security boundary.
 
 ## Development
 
@@ -72,14 +92,14 @@ cargo test
 cargo run -- sync --check
 ```
 
-`Cargo.toml` forbids `unsafe` code and denies `clippy::unwrap_used`, `clippy::expect_used`, and `clippy::panic`.
+`Cargo.toml` forbids `unsafe` code and denies `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, `clippy::todo`, and `clippy::unimplemented`.
 
-## CI, Releases, and Commit Vocabulary
+## CI, releases, and commit vocabulary
 
 - `.github/workflows/ci.yml` runs on all pull requests and pushes to `main` with no `paths:` filter so the required `CI` status check always reports.
 - `pr-checks.yml`, `lint-pr.yml`, `auto-draft-pr.yml`, and `release-drafter.yml` call `PineappleEmperor/release-flow` pinned by commit SHA.
-- `.github/workflows/release-binary.yml` runs on published releases, builds `ananas-shield-x86_64-unknown-linux-musl`, verifies static linkage with `file ... | grep -q "statically linked"`, generates `SHA256SUMS`, and uploads both assets via `gh release upload --clobber` without modifying the release body written by `release-drafter.yml`.
-- Commit subjects and PR titles follow Conventional Commits (`<type>(<scope>)!: <lowercase imperative>`, subject-only, max 72 chars, no trailing period, no `and` after `:`, no AI-attribution trailers). `.github/release-drafter.yml` maps them to release labels:
+- `.github/workflows/release-binary.yml` runs on published releases (and supports `workflow_dispatch` with a validated `tag_name`), builds `ananas-shield-x86_64-unknown-linux-musl`, verifies static linkage (`statically linked` or `static-pie linked` with no `INTERP` program header), generates `SHA256SUMS`, and uploads both assets via `gh release upload --clobber` without modifying the release body written by `release-drafter.yml`.
+- Commit subjects and PR titles follow Conventional Commits (`<type>(<scope>)!: <lowercase imperative>`, subject-only, max 72 chars, no trailing period, no `and` after `:`, no editorializing words, no AI-attribution trailers, no `BREAKING CHANGE:` footer). `.github/release-drafter.yml` maps them to release labels:
   - `!:` -> `xfeat` (major bump, Breaking Changes)
   - `feat:` -> `feature` (minor bump, Features)
   - `fix:` -> `fix` (patch bump, Fixes)
