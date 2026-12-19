@@ -514,7 +514,7 @@ fn test_locate_paths_only_and_skips_ignored_dirs_and_dir_symlinks() {
     write_file(&repo.join("src/bin.dat"), "needle\0binary");
     std::fs::write(repo.join("src/nonutf8.bin"), [0xff, 0xfe, b'n', b'e']).unwrap();
 
-    // Ignored directories must be skipped.
+    // Ignored directories must be skipped, including when targeted directly via `under`.
     for ignored in [
         ".git",
         ".tmp",
@@ -526,6 +526,10 @@ fn test_locate_paths_only_and_skips_ignored_dirs_and_dir_symlinks() {
     ] {
         write_file(&repo.join(ignored).join("ignored.txt"), "needle\n");
     }
+    write_file(&repo.join(".tmp/secret.txt"), "secret\n");
+    write_file(&repo.join(".git/secret.txt"), "secret\n");
+    write_file(&repo.join("target/debug/secret.txt"), "secret\n");
+    symlink(repo.join(".git"), repo.join("src/git_link")).unwrap();
 
     // External directory symlink and internal directory symlink must not be followed.
     write_file(&outside.join("ext_hit.txt"), "needle\n");
@@ -559,6 +563,12 @@ fn test_locate_paths_only_and_skips_ignored_dirs_and_dir_symlinks() {
     // `under` prefix scopes results.
     let scoped = gate.locate("needle", "src").unwrap();
     assert_eq!(scoped, vec!["src/hit.txt", "src/in_repo_link.txt"]);
+
+    // Targeting an ignored directory directly (or through an in-repo symlink) returns empty.
+    assert!(gate.locate("secret", ".tmp").unwrap().is_empty());
+    assert!(gate.locate("secret", ".git").unwrap().is_empty());
+    assert!(gate.locate("secret", "target/debug").unwrap().is_empty());
+    assert!(gate.locate("secret", "src/git_link").unwrap().is_empty());
 
     // Cap at 200 matches (201 matching files must error).
     for i in 0..201 {

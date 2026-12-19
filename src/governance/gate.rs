@@ -240,7 +240,11 @@ impl GovernanceGate {
         let start = if under.is_empty() {
             self.repo.clone()
         } else {
-            self.repo.join(self.safe_relpath(under)?)
+            let rel = self.safe_relpath(under)?;
+            if has_ignored_component(&rel) {
+                return Ok(Vec::new());
+            }
+            self.repo.join(rel)
         };
 
         let mut hits = Vec::new();
