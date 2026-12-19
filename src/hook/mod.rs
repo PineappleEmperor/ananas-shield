@@ -9,6 +9,8 @@ use crate::cli::{HarnessArg, HookGuard};
 use crate::config::Harness;
 use crate::error::Result;
 
+const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
+
 const READ_ONLY_ERROR_MARKERS: &[&str] = &[
     "Read-only file system",
     "Permission denied",
@@ -20,9 +22,11 @@ const READ_ONLY_ERROR_MARKERS: &[&str] = &[
 pub(crate) struct HookInput {
     pub harness: Harness,
     pub cwd: PathBuf,
+    pub tool_cwd: Option<PathBuf>,
     pub shell_command: Option<String>,
     pub file_path: Option<String>,
     pub mcp_target: Option<(String, String)>,
+    pub mcp_bundle_path: Option<String>,
     pub stop_hook_active: bool,
     pub termination_reason: Option<String>,
     pub tool_failed: bool,
@@ -37,7 +41,9 @@ pub(crate) enum GuardOutcome {
 
 pub fn run_hook(guard: HookGuard, harness_override: Option<HarnessArg>) -> Result<()> {
     let mut bytes = Vec::new();
-    std::io::stdin().read_to_end(&mut bytes)?;
+    std::io::stdin()
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_end(&mut bytes)?;
     let Ok(stdin_json) = String::from_utf8(bytes) else {
         return Ok(());
     };
@@ -90,7 +96,8 @@ fn detect_harness(override_arg: Option<HarnessArg>, obj: &Map<String, Value>) ->
     }
 
     if let Some(tool) = obj.get("tool_name").and_then(Value::as_str)
-        && (tool == "run_shell_command" || (tool.starts_with("mcp_") && !tool.starts_with("mcp__")))
+        && (matches!(tool, "run_shell_command" | "write_file" | "replace")
+            || (tool.starts_with("mcp_") && !tool.starts_with("mcp__")))
     {
         return Harness::Gemini;
     }
@@ -152,7 +159,16 @@ fn normalize_input(
         }
     };
 
+    let tool_cwd = match harness {
+        Harness::Antigravity => first_non_empty_key(tool_call_args, &["Cwd", "cwd"])
+            .or_else(|| first_non_empty_key(tool_input, &["dir_path", "cwd"]))
+            .map(PathBuf::from),
+        Harness::Gemini => first_non_empty_key(tool_input, &["dir_path", "cwd"]).map(PathBuf::from),
+        Harness::Claude => first_non_empty_key(tool_input, &["cwd"]).map(PathBuf::from),
+    };
+
     let mcp_target = extract_mcp_target(harness, tool_name.as_deref(), tool_call_args);
+    let mcp_bundle_path = extract_mcp_bundle_path(harness, tool_call_args, tool_input);
 
     let stop_hook_active = match harness {
         Harness::Antigravity => obj
@@ -175,9 +191,11 @@ fn normalize_input(
     HookInput {
         harness,
         cwd,
+        tool_cwd,
         shell_command,
         file_path,
         mcp_target,
+        mcp_bundle_path,
         stop_hook_active,
         termination_reason,
         tool_failed,
@@ -229,12 +247,33 @@ fn parse_claude_mcp(name: &str) -> Option<(String, String)> {
     Some((server.to_owned(), tool.to_owned()))
 }
 
+fn extract_mcp_bundle_path(
+    harness: Harness,
+    tool_call_args: Option<&Map<String, Value>>,
+    tool_input: Option<&Map<String, Value>>,
+) -> Option<String> {
+    match harness {
+        Harness::Antigravity => tool_call_args
+            .and_then(|a| a.get("Arguments"))
+            .and_then(Value::as_object)
+            .and_then(|args| args.get("bundle"))
+            .and_then(non_empty_str)
+            .map(ToOwned::to_owned),
+        Harness::Claude | Harness::Gemini => tool_input
+            .and_then(|a| a.get("bundle"))
+            .and_then(non_empty_str)
+            .map(ToOwned::to_owned),
+    }
+}
+
 fn parse_gemini_mcp(name: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix("mcp_")?;
-    if let Some(tool) = rest.strip_prefix("git-gate_")
-        && !tool.is_empty()
-    {
-        return Some(("git-gate".to_owned(), tool.to_owned()));
+    for known in ["git-gate", "governance"] {
+        if let Some(tool) = rest.strip_prefix(known).and_then(|r| r.strip_prefix('_'))
+            && !tool.is_empty()
+        {
+            return Some((known.to_owned(), tool.to_owned()));
+        }
     }
     let (server, tool) = rest.rsplit_once('_')?;
     if server.is_empty() || tool.is_empty() {
@@ -264,6 +303,9 @@ fn detect_tool_failed(
             }
             if resp.get("success").and_then(Value::as_bool) == Some(false) {
                 return true;
+            }
+            if resp.get("success").and_then(Value::as_bool) == Some(true) {
+                return false;
             }
             for key in ["stderr", "output"] {
                 if let Some(text) = resp.get(key).and_then(Value::as_str)

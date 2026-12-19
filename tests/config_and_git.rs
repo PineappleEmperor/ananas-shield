@@ -43,7 +43,7 @@ harnesses = ["claude"]
     assert!(cfg.worktree.include.is_empty());
     assert!(cfg.rules.is_empty());
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_tempdir();
     assert!(!cfg.governance.effective_enabled(dir.path()));
     let gov_path = dir.path().join(".agents/governance.toml");
     std::fs::create_dir_all(gov_path.parent().unwrap()).unwrap();
@@ -65,7 +65,7 @@ harnesses = ["claude", "gemini", "claude", "antigravity"]
 
 #[test]
 fn test_shield_config_load_from_repo_root() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_tempdir();
     let cfg_path = dir.path().join(".agents/shield.toml");
     std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
     std::fs::write(
@@ -283,7 +283,7 @@ docs = ["AGENTS.md"]
     assert_eq!(other.name, "fallback");
     assert!(!other.read_only);
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_tempdir();
     let bad_glob_path = dir.path().join("governance.toml");
     std::fs::write(
         &bad_glob_path,
@@ -454,6 +454,8 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(dir)
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Test User")
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "Test User")
@@ -516,11 +518,13 @@ fn test_git_repo_discover_and_queries() {
     std::fs::write(repo_dir.join("a.txt"), "initial\n").unwrap();
     assert!(!repo.is_dirty_tracked().unwrap());
 
-    // Fall back to empty tree when base ref does not exist.
-    let changed_init = repo
-        .changed_files_since(Some("nonexistent-base"), "main")
-        .unwrap();
+    // Fall back to empty tree when default base ref does not exist; explicit nonexistent --base errors.
+    let changed_init = repo.changed_files_since(None, "nonexistent-base").unwrap();
     assert_eq!(changed_init, vec!["a.txt"]);
+    assert!(
+        repo.changed_files_since(Some("nonexistent-base"), "main")
+            .is_err()
+    );
     assert_eq!(repo.commits_ahead("nonexistent-base").unwrap(), 1);
 
     // Feature branch ahead of main.
@@ -1060,4 +1064,144 @@ docs = ["AGENTS.md"]
             "expected source_rule case to be rejected:\n{case}"
         );
     }
+}
+
+#[test]
+fn test_config_rejects_bad_governance_config_sources_dir_and_control_char_globs() {
+    for bad_gov in ["/etc/passwd", "../outside.toml", "a/../b.toml", "a\0b.toml"] {
+        let raw = format!(
+            "schema_version = 1\nharnesses = [\"claude\"]\n\n[governance]\nconfig = {bad_gov:?}\n"
+        );
+        assert!(
+            ShieldConfig::from_toml(&raw).is_err(),
+            "expected governance.config {bad_gov:?} to be rejected"
+        );
+    }
+
+    let bad_glob = r#"
+schema_version = 1
+harnesses = ["antigravity"]
+
+[[rules]]
+id = "inject"
+trigger = "glob"
+paths = ["src/*.rs\ntrigger: always_on"]
+content = "hi"
+"#;
+    assert!(ShieldConfig::from_toml(bad_glob).is_err());
+
+    for bad_sources_dir in [".", "docs/./a", "docs//a", "{1}", "{1}/sub"] {
+        let raw = format!(
+            r#"
+schema_version = 1
+
+[[tiers]]
+name = "reference"
+patterns = ["reference/**"]
+docs = ["AGENTS.md"]
+
+[[source_rules]]
+tiers = ["reference"]
+pattern = '([a-z]+)'
+sources_dir = {bad_sources_dir:?}
+"#
+        );
+        assert!(
+            GovernanceConfig::from_toml(&raw).is_err(),
+            "expected sources_dir {bad_sources_dir:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_state_store_prefers_newer_fallback_and_rejects_symlink_dir() {
+    let scratch = scratch_tempdir();
+    let sha = "2222222222222222222222222222222222222222";
+    let primary = scratch.path().join("primary");
+    let fallback = scratch.path().join("fallback");
+    let store = StateStore::with_dirs(primary.clone(), fallback.clone(), 32);
+
+    let old_stamp = TestStamp {
+        tree_sha: sha.to_owned(),
+        ok: false,
+    };
+    let new_stamp = TestStamp {
+        tree_sha: sha.to_owned(),
+        ok: true,
+    };
+
+    let p_path = store
+        .write_json(StampKind::Review, sha, &old_stamp)
+        .unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(60);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    // Write newer stamp directly into fallback (simulating read-only primary fallback write).
+    let fb_dir = fallback.join("review");
+    std::fs::create_dir_all(&fb_dir).unwrap();
+    let fb_path = fb_dir.join(format!("{sha}.json"));
+    std::fs::write(&fb_path, serde_json::to_vec_pretty(&new_stamp).unwrap()).unwrap();
+
+    let loaded = store
+        .read_json::<TestStamp>(StampKind::Review, sha)
+        .unwrap()
+        .unwrap();
+    assert!(
+        loaded.ok,
+        "expected newer fallback stamp to win over stale primary"
+    );
+
+    // Symlinked state dir must be refused.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_outside = scratch.path().join("real-outside");
+        std::fs::create_dir_all(&real_outside).unwrap();
+        let sym_primary = scratch.path().join("sym-primary");
+        symlink(&real_outside, &sym_primary).unwrap();
+        let sym_store = StateStore::with_dirs(sym_primary, scratch.path().join("fb2"), 32);
+        assert!(
+            sym_store
+                .write_json(StampKind::Verify, sha, &new_stamp)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn test_git_repo_commits_directly_on_main_compare_against_origin_main() {
+    let scratch = scratch_tempdir();
+    let repo_dir = scratch.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "# v1\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    // Simulate origin/main pointing at initial commit, then commit directly on main.
+    let base_sha = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+    run_git(
+        &repo_dir,
+        &["update-ref", "refs/remotes/origin/main", &base_sha],
+    );
+
+    std::fs::write(repo_dir.join("README.md"), "# v2\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(
+        &repo_dir,
+        &["commit", "-m", "update readme directly on main"],
+    );
+
+    let repo = GitRepo::discover(&repo_dir).unwrap();
+    assert_eq!(repo.commits_ahead("main").unwrap(), 1);
+    assert_eq!(
+        repo.changed_files_since(None, "main").unwrap(),
+        vec!["README.md"]
+    );
 }

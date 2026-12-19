@@ -4,6 +4,7 @@ pub mod error;
 pub mod git;
 pub mod governance;
 pub mod hook;
+pub(crate) mod path;
 pub mod shell;
 pub mod sync;
 pub mod verify;
@@ -26,9 +27,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(ShieldError::CommandFailed(format!(
-                    "sync drift detected: {files}"
-                )));
+                return Err(ShieldError::SyncDrift(files));
             }
             Ok(())
         }

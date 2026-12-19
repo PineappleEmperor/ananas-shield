@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Debug, Parser)]
 #[command(
     name = "ananas-shield",
+    version,
     about = "Cross-harness agent guardrails and governance"
 )]
 pub struct Cli {
@@ -47,10 +48,14 @@ pub enum Command {
     /// Record a prose/review verdict stamp bound to HEAD^{tree}.
     ReviewStamp {
         /// Verdict value ("pass" or "fail").
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with = "verdict_file",
+            required_unless_present = "verdict_file"
+        )]
         verdict: Option<String>,
         /// Path to a file containing VERDICT: pass|fail and optional TREE_SHA: <sha>.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "verdict", required_unless_present = "verdict")]
         verdict_file: Option<PathBuf>,
         /// Reviewer name stored in the stamp.
         #[arg(long, default_value = "humanizer")]

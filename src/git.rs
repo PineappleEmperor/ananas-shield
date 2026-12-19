@@ -11,7 +11,8 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{Result, ShieldError};
 
-const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 const DEFAULT_MAX_ENTRIES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,20 +43,21 @@ impl GitRepo {
     }
 
     pub fn head_tree(&self) -> Result<Option<String>> {
-        let out = run_git_output(
-            &self.toplevel,
-            &["rev-parse", "--verify", "--quiet", "HEAD^{tree}"],
-        )?;
+        self.rev_tree("HEAD")
+    }
+
+    pub fn rev_tree(&self, rev: &str) -> Result<Option<String>> {
+        validate_git_ref(rev)?;
+        let spec = format!("{rev}^{{tree}}");
+        let args = ["rev-parse", "--verify", "--quiet", spec.as_str()];
+        let out = run_git_output(&self.toplevel, &args)?;
         if out.status.success() {
-            return parse_utf8_trimmed(out.stdout, "rev-parse HEAD^{tree}").map(Some);
+            return parse_utf8_trimmed(out.stdout, &format!("rev-parse {spec}")).map(Some);
         }
         if out.status.code() == Some(1) {
             return Ok(None);
         }
-        Err(git_failure(
-            &["rev-parse", "--verify", "--quiet", "HEAD^{tree}"],
-            &out,
-        ))
+        Err(git_failure(&args, &out))
     }
 
     pub fn head_sha(&self) -> Result<String> {
@@ -77,11 +79,18 @@ impl GitRepo {
     ) -> Result<Vec<String>> {
         let candidate = base_ref.unwrap_or(default_base);
         validate_git_ref(candidate)?;
-        if self.head_tree()?.is_none() {
+        let Some(head_tree) = self.head_tree()? else {
             return Ok(Vec::new());
+        };
+
+        let resolved = self.resolve_base_commit(candidate, base_ref.is_some())?;
+        if base_ref.is_some() && resolved.is_none() {
+            return Err(ShieldError::Git(format!(
+                "base ref {candidate:?} does not resolve to a commit"
+            )));
         }
 
-        if let Some(resolved) = self.resolve_base_commit(candidate)?
+        if let Some(resolved) = resolved
             && self.has_merge_base(&resolved)?
         {
             let range = format!("{resolved}...HEAD");
@@ -93,7 +102,12 @@ impl GitRepo {
             return parse_nul_paths(out.stdout);
         }
 
-        let args = ["diff", "--name-only", "-z", EMPTY_TREE_SHA, "HEAD"];
+        let empty_tree = if head_tree.len() == 64 {
+            EMPTY_TREE_SHA256
+        } else {
+            EMPTY_TREE_SHA1
+        };
+        let args = ["diff", "--name-only", "-z", empty_tree, "HEAD"];
         let out = run_git_output(&self.toplevel, &args)?;
         if !out.status.success() {
             return Err(git_failure(&args, &out));
@@ -107,7 +121,7 @@ impl GitRepo {
             return Ok(0);
         }
 
-        let raw_count = if let Some(resolved) = self.resolve_base_commit(default_base)? {
+        let raw_count = if let Some(resolved) = self.resolve_base_commit(default_base, false)? {
             let range = format!("{resolved}..HEAD");
             run_git_stdout(&self.toplevel, &["rev-list", "--count", range.as_str()])?
         } else {
@@ -119,14 +133,34 @@ impl GitRepo {
             .map_err(|err| ShieldError::Git(format!("invalid commit count {raw_count:?}: {err}")))
     }
 
-    fn resolve_base_commit(&self, base: &str) -> Result<Option<String>> {
+    fn resolve_base_commit(&self, base: &str, explicit: bool) -> Result<Option<String>> {
         validate_git_ref(base)?;
-        if self.commit_exists(base)? {
+        if let Some(base_sha) = self.resolve_commit_sha(base)? {
+            // When working directly on `base_branch` (e.g. local commits on `main`),
+            // fall back to `origin/<base>` or `@{upstream}` if it points to a different commit.
+            if !explicit
+                && let Ok(head_sha) = self.head_sha()
+                && base_sha == head_sha
+            {
+                if !base.starts_with("origin/") {
+                    let remote_ref = format!("origin/{base}");
+                    if let Some(remote_sha) = self.resolve_commit_sha(&remote_ref)?
+                        && remote_sha != head_sha
+                    {
+                        return Ok(Some(remote_ref));
+                    }
+                }
+                if let Some(upstream_sha) = self.resolve_commit_sha("@{upstream}")?
+                    && upstream_sha != head_sha
+                {
+                    return Ok(Some("@{upstream}".to_owned()));
+                }
+            }
             return Ok(Some(base.to_owned()));
         }
         if !base.starts_with("origin/") {
             let remote_ref = format!("origin/{base}");
-            if self.commit_exists(&remote_ref)? {
+            if self.resolve_commit_sha(&remote_ref)?.is_some() {
                 return Ok(Some(remote_ref));
             }
         }
@@ -146,16 +180,16 @@ impl GitRepo {
         Err(git_failure(&args, &out))
     }
 
-    fn commit_exists(&self, rev: &str) -> Result<bool> {
+    fn resolve_commit_sha(&self, rev: &str) -> Result<Option<String>> {
         validate_git_ref(rev)?;
         let spec = format!("{rev}^{{commit}}");
         let args = ["rev-parse", "--verify", "--quiet", spec.as_str()];
         let out = run_git_output(&self.toplevel, &args)?;
         if out.status.success() {
-            return Ok(true);
+            return parse_utf8_trimmed(out.stdout, &format!("rev-parse {spec}")).map(Some);
         }
         if out.status.code() == Some(1) {
-            return Ok(false);
+            return Ok(None);
         }
         Err(git_failure(&args, &out))
     }
@@ -207,14 +241,27 @@ impl StateStore {
         value: &T,
     ) -> Result<PathBuf> {
         validate_tree_sha(tree_sha)?;
-        let payload = serde_json::to_vec_pretty(value)?;
+        let mut payload = serde_json::to_vec_pretty(value)?;
+        payload.push(b'\n');
 
         let primary_dir = self.primary.join(kind.as_dir_name());
-        match write_stamp_in_dir(&primary_dir, tree_sha, &payload, self.max_entries) {
+        match write_stamp_in_dir(
+            &self.primary,
+            &primary_dir,
+            tree_sha,
+            &payload,
+            self.max_entries,
+        ) {
             Ok(path) => Ok(path),
             Err(WriteAttemptError::FallbackEligible(_)) => {
                 let fallback_dir = self.fallback.join(kind.as_dir_name());
-                match write_stamp_in_dir(&fallback_dir, tree_sha, &payload, self.max_entries) {
+                match write_stamp_in_dir(
+                    &self.fallback,
+                    &fallback_dir,
+                    tree_sha,
+                    &payload,
+                    self.max_entries,
+                ) {
                     Ok(path) => Ok(path),
                     Err(WriteAttemptError::FallbackEligible(err)) => Err(err.into()),
                     Err(WriteAttemptError::Fatal(err)) => Err(err),
@@ -232,13 +279,18 @@ impl StateStore {
         validate_tree_sha(tree_sha)?;
         let filename = format!("{tree_sha}.json");
 
+        let mut best: Option<(SystemTime, T)> = None;
+        let mut first_err: Option<ShieldError> = None;
+
         for base in [&self.primary, &self.fallback] {
-            let path = base.join(kind.as_dir_name()).join(&filename);
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let value = serde_json::from_slice(&bytes)?;
-                    return Ok(Some(value));
-                }
+            let dir = base.join(kind.as_dir_name());
+            let path = dir.join(&filename);
+            if path_has_symlink_component(base, &path) {
+                continue;
+            }
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_file() => meta,
+                Ok(_) => continue,
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -249,10 +301,56 @@ impl StateStore {
                 {
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.into());
+                    }
+                    continue;
+                }
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::NotFound
+                            | ErrorKind::NotADirectory
+                            | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.into());
+                    }
+                    continue;
+                }
+            };
+            match serde_json::from_slice::<T>(&bytes) {
+                Ok(value) => {
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    let replace = best
+                        .as_ref()
+                        .is_none_or(|(best_mtime, _)| mtime > *best_mtime);
+                    if replace {
+                        best = Some((mtime, value));
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.into());
+                    }
+                }
             }
         }
 
+        if let Some((_, value)) = best {
+            return Ok(Some(value));
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(None)
     }
 }
@@ -263,16 +361,29 @@ enum WriteAttemptError {
 }
 
 fn write_stamp_in_dir(
+    store_root: &Path,
     dir: &Path,
     tree_sha: &str,
     payload: &[u8],
     max_entries: usize,
 ) -> std::result::Result<PathBuf, WriteAttemptError> {
+    if path_has_symlink_component(store_root, dir) {
+        return Err(WriteAttemptError::Fatal(ShieldError::Config(format!(
+            "refusing to write state into symlinked directory {}",
+            dir.display()
+        ))));
+    }
     if let Err(err) = ensure_private_dir(dir) {
         if is_fallback_error(&err) {
             return Err(WriteAttemptError::FallbackEligible(err));
         }
         return Err(WriteAttemptError::Fatal(err.into()));
+    }
+    if path_has_symlink_component(store_root, dir) {
+        return Err(WriteAttemptError::Fatal(ShieldError::Config(format!(
+            "refusing to write state into symlinked directory {}",
+            dir.display()
+        ))));
     }
 
     let nonce = random_nonce_hex().map_err(WriteAttemptError::Fatal)?;
@@ -294,16 +405,45 @@ fn write_stamp_in_dir(
     drop(file);
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
+        if is_fallback_error(&err) {
+            return Err(WriteAttemptError::FallbackEligible(err));
+        }
         return Err(WriteAttemptError::Fatal(err.into()));
     }
 
     if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
         let _ = std::fs::remove_file(&tmp_path);
+        if is_fallback_error(&err) {
+            return Err(WriteAttemptError::FallbackEligible(err));
+        }
         return Err(WriteAttemptError::Fatal(err.into()));
     }
 
     prune_old_entries(dir, &final_path, max_entries).map_err(WriteAttemptError::Fatal)?;
     Ok(final_path)
+}
+
+fn path_has_symlink_component(store_root: &Path, target: &Path) -> bool {
+    // Check store_root itself (and its parent if store_root is inside `.tmp`) plus every
+    // component down to target.
+    if let Ok(meta) = std::fs::symlink_metadata(store_root)
+        && meta.file_type().is_symlink()
+    {
+        return true;
+    }
+    let Ok(rel) = target.strip_prefix(store_root) else {
+        return false;
+    };
+    let mut cur = store_root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {

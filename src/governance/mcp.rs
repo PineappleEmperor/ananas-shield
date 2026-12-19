@@ -9,6 +9,9 @@ use crate::git::GitRepo;
 use crate::governance::gate::GovernanceGate;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+const SHRINK_LINE_THRESHOLD: usize = 64 * 1024;
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -16,7 +19,7 @@ const INVALID_PARAMS: i64 = -32602;
 
 pub fn run_governance_mcp(root_override: Option<&Path>) -> Result<()> {
     let root = resolve_root(root_override)?;
-    let gov_path = resolve_governance_config_path(&root);
+    let gov_path = resolve_governance_config_path(&root)?;
     let config = GovernanceConfig::load(&gov_path)?;
     let rotation_override = parse_rotation_override()?;
     let gate = GovernanceGate::new(root, config, rotation_override)?;
@@ -30,22 +33,85 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<()> {
-    let mut line = String::new();
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line)?;
-        if bytes == 0 {
-            break;
+        buf.clear();
+        if buf.capacity() > SHRINK_LINE_THRESHOLD {
+            buf.shrink_to(SHRINK_LINE_THRESHOLD);
         }
+        let Some(oversized) = read_bounded_line(&mut reader, &mut buf, MAX_MCP_LINE_BYTES)? else {
+            break;
+        };
+        if oversized {
+            write_response(
+                &mut writer,
+                &jsonrpc_error(
+                    Value::Null,
+                    PARSE_ERROR,
+                    format!("Parse error: request exceeds {MAX_MCP_LINE_BYTES} bytes"),
+                ),
+            )?;
+            continue;
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(text) => text,
+            Err(err) => {
+                write_response(
+                    &mut writer,
+                    &jsonrpc_error(
+                        Value::Null,
+                        PARSE_ERROR,
+                        format!("Parse error: invalid UTF-8: {err}"),
+                    ),
+                )?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
 
-        if let Some(response) = handle_line(gate, &line) {
+        if let Some(response) = handle_line(gate, line) {
             write_response(&mut writer, &response)?;
         }
     }
     Ok(())
+}
+
+/// Reads up to `limit` bytes until `'\n'` or EOF.
+/// Returns `Ok(None)` at clean EOF, `Ok(Some(false))` for a complete line within `limit`,
+/// or `Ok(Some(true))` after draining an oversized line through its newline/EOF.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<Option<bool>> {
+    let mut oversized = false;
+    let mut read_any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if read_any { Some(oversized) } else { None });
+        }
+        read_any = true;
+        let (chunk, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (&available[..=idx], true),
+            None => (available, false),
+        };
+        let consumed = chunk.len();
+        if !oversized {
+            if buf.len().saturating_add(consumed) > limit {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consumed);
+        if done {
+            return Ok(Some(oversized));
+        }
+    }
 }
 
 fn resolve_root(root_override: Option<&Path>) -> Result<PathBuf> {
@@ -61,12 +127,11 @@ fn resolve_root(root_override: Option<&Path>) -> Result<PathBuf> {
         .map_or(cwd, |repo| repo.toplevel))
 }
 
-fn resolve_governance_config_path(root: &Path) -> PathBuf {
-    if let Ok(shield) = ShieldConfig::load(root) {
-        root.join(shield.governance.config)
-    } else {
-        root.join(".agents").join("governance.toml")
+fn resolve_governance_config_path(root: &Path) -> Result<PathBuf> {
+    if let Some(shield) = ShieldConfig::load_optional(root)? {
+        return shield.governance.resolve_config_path(root);
     }
+    Ok(root.join(".agents").join("governance.toml"))
 }
 
 fn parse_rotation_override() -> Result<Option<u64>> {
@@ -104,7 +169,13 @@ fn handle_line(gate: &GovernanceGate, line: &str) -> Option<Value> {
         }
     };
 
-    let obj = value.as_object()?;
+    let Some(obj) = value.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            INVALID_REQUEST,
+            "Invalid Request: expected JSON object".to_owned(),
+        ));
+    };
     let id = obj.get("id").cloned();
 
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
@@ -122,12 +193,13 @@ fn handle_line(gate: &GovernanceGate, line: &str) -> Option<Value> {
 
     let response = match method {
         "initialize" => {
-            let protocol_version = obj
+            let requested = obj
                 .get("params")
                 .and_then(Value::as_object)
                 .and_then(|params| params.get("protocolVersion"))
-                .and_then(Value::as_str)
-                .filter(|version| !version.is_empty())
+                .and_then(Value::as_str);
+            let protocol_version = requested
+                .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
             jsonrpc_ok(
                 req_id,
@@ -142,7 +214,7 @@ fn handle_line(gate: &GovernanceGate, line: &str) -> Option<Value> {
             )
         }
         "ping" => jsonrpc_ok(req_id, json!({})),
-        "tools/list" => jsonrpc_ok(req_id, json!({ "tools": tool_definitions() })),
+        "tools/list" => jsonrpc_ok(req_id, json!({ "tools": tool_definitions(gate) })),
         "tools/call" => handle_tool_call(gate, req_id, obj.get("params")),
         _ => jsonrpc_error(
             req_id,
@@ -272,35 +344,67 @@ fn handle_tool_call(gate: &GovernanceGate, id: Value, params: Option<&Value>) ->
     }
 }
 
-fn tool_definitions() -> Value {
+fn tool_definitions(gate: &GovernanceGate) -> Value {
+    let tiers = gate.tier_names();
+    let mut tier_schema = Map::new();
+    tier_schema.insert("type".to_owned(), Value::String("string".to_owned()));
+    let tier_desc = if tiers.is_empty() {
+        "Governance tier name.".to_owned()
+    } else {
+        format!("Governance tier name (configured: {}).", tiers.join(", "))
+    };
+    tier_schema.insert("description".to_owned(), Value::String(tier_desc));
+    if !tiers.is_empty() {
+        tier_schema.insert(
+            "enum".to_owned(),
+            Value::Array(
+                tiers
+                    .iter()
+                    .map(|name| Value::String((*name).to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+
+    let get_file_desc = if gate.has_source_rules() {
+        "Read a governed file using a ReceiptKey (returning an EditKey for writable tiers), or read a source_rules reference file without a ReceiptKey to mark it read for patch_file."
+    } else {
+        "Read a governed file using a ReceiptKey and receive an EditKey for writable tiers."
+    };
+
+    let patch_file_desc = if gate.has_source_rules() {
+        "Apply a unique exact-string replacement to a writable governed file using an EditKey. Enforces source_rules unread-source checks before writing."
+    } else {
+        "Apply a unique exact-string replacement to a writable governed file using an EditKey."
+    };
+
     json!([
         {
             "name": "get_docs",
             "description": "Read the governing documents for a governance tier and receive a ReceiptKey.",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tier": {
-                        "type": "string",
-                        "description": "Governance tier name."
-                    }
+                    "tier": Value::Object(tier_schema)
                 },
                 "required": ["tier"]
             }
         },
         {
             "name": "get_file",
-            "description": "Read a governed file using a ReceiptKey and receive an EditKey.",
+            "description": get_file_desc,
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Repository-relative path to the governed file."
+                        "description": "Repository-relative path to the governed or source_rules file."
                     },
                     "ReceiptKey": {
                         "type": "string",
-                        "description": "Read-receipt key returned by get_docs for the file's tier."
+                        "description": "Read-receipt key returned by get_docs for the file's tier (optional for source_rules read-only sources or when gate is OPEN)."
                     }
                 },
                 "required": ["path"]
@@ -308,7 +412,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "patch_file",
-            "description": "Apply a unique exact-string replacement to a governed file using an EditKey.",
+            "description": patch_file_desc,
+            "annotations": { "readOnlyHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -326,7 +431,7 @@ fn tool_definitions() -> Value {
                     },
                     "EditKey": {
                         "type": "string",
-                        "description": "Edit key returned by get_file or the previous patch_file call."
+                        "description": "Edit key returned by get_file or the previous patch_file call (optional only when gate is OPEN)."
                     }
                 },
                 "required": ["path", "old_string", "new_string"]
@@ -335,6 +440,7 @@ fn tool_definitions() -> Value {
         {
             "name": "locate",
             "description": "Search repository files by regular expression and return matching paths only.",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -344,7 +450,7 @@ fn tool_definitions() -> Value {
                     },
                     "under": {
                         "type": "string",
-                        "description": "Optional repository-relative path prefix to scope the search."
+                        "description": "Optional repository-relative path prefix to scope the search (empty or '.' searches from repo root)."
                     }
                 },
                 "required": ["pattern"]
@@ -353,6 +459,7 @@ fn tool_definitions() -> Value {
         {
             "name": "find_files",
             "description": "List repository files matching a repository-relative glob pattern.",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {

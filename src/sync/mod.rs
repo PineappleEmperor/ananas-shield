@@ -3,10 +3,14 @@ pub mod render;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::{Harness, ShieldConfig};
 use crate::error::{Result, ShieldError};
+use crate::path::{ensure_no_symlinks_under, resolve_path_to_repo};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SyncReport {
@@ -21,6 +25,8 @@ enum PlannedAction {
 }
 
 pub fn run_sync(repo_root: &Path, check_only: bool) -> Result<SyncReport> {
+    let canon_root = std::fs::canonicalize(repo_root)?;
+    let repo_root = canon_root.as_path();
     let cfg = ShieldConfig::load(repo_root)?;
     let gov_enabled = cfg.governance.effective_enabled(repo_root);
     let emit_mcp = gov_enabled && cfg.governance.effective_emit_mcp_config(gov_enabled);
@@ -180,7 +186,7 @@ where
     H: FnOnce(&str) -> Result<bool>,
     M: FnOnce(Option<&str>) -> Result<Option<String>>,
 {
-    let full = repo_root.join(&rel);
+    let full = ensure_no_symlinks_under(repo_root, &rel)?;
     let existing = read_optional_utf8(&full)?;
 
     if !enabled {
@@ -214,8 +220,11 @@ fn plan_delete_if_marked<F>(
 where
     F: FnOnce(&str) -> bool,
 {
-    let full = repo_root.join(&rel);
-    if !full.is_file() {
+    let full = ensure_no_symlinks_under(repo_root, &rel)?;
+    let Ok(meta) = std::fs::symlink_metadata(&full) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_file() {
         return Ok(());
     }
     let bytes = std::fs::read(&full)?;
@@ -234,8 +243,11 @@ fn plan_stale_marked_rules(
     keep: &BTreeSet<PathBuf>,
     plan: &mut BTreeMap<PathBuf, PlannedAction>,
 ) -> Result<()> {
-    let dir = repo_root.join(dir_rel);
-    if !dir.is_dir() {
+    let dir = ensure_no_symlinks_under(repo_root, Path::new(dir_rel))?;
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_dir() {
         return Ok(());
     }
     for entry_res in std::fs::read_dir(&dir)? {
@@ -273,7 +285,7 @@ fn apply_plan(
     let mut report = SyncReport::default();
 
     for (rel, action) in plan {
-        let full = repo_root.join(&rel);
+        let full = ensure_no_symlinks_under(repo_root, &rel)?;
         match action {
             PlannedAction::Write(desired) => {
                 let current = read_optional_bytes(&full)?;
@@ -286,13 +298,18 @@ fn apply_plan(
                     if let Some(parent) = full.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(&full, desired)?;
+                    // Re-check right before writing so no parent or target became a symlink.
+                    let verified = ensure_no_symlinks_under(repo_root, &rel)?;
+                    write_file_atomic(&verified, desired.as_bytes())?;
                     report.written.push(rel);
                 }
             }
             PlannedAction::Delete => {
-                if !full.exists() {
-                    continue;
+                match std::fs::symlink_metadata(&full) {
+                    Ok(meta) if meta.file_type().is_file() => {}
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
                 }
                 if check_only {
                     report.drifted.push(rel);
@@ -322,9 +339,57 @@ fn load_source_or_content(
         )));
     };
     let rel = validate_relative_source_path(label, src)?;
-    let full = repo_root.join(rel);
-    std::fs::read_to_string(&full)
+    let (resolved, _) = resolve_path_to_repo(repo_root, &rel).map_err(|err| {
+        ShieldError::Config(format!(
+            "{label}: source path {src:?} cannot escape repository: {err}"
+        ))
+    })?;
+    let meta = std::fs::symlink_metadata(&resolved).map_err(|err| {
+        ShieldError::Config(format!("failed to inspect {label} source {src:?}: {err}"))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ShieldError::Config(format!(
+            "{label}: source path {src:?} must be a regular file"
+        )));
+    }
+    std::fs::read_to_string(&resolved)
         .map_err(|err| ShieldError::Config(format!("failed to read {label} source {src:?}: {err}")))
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        ShieldError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        ))
+    })?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sync");
+    let mut nonce_bytes = [0u8; 8];
+    getrandom::fill(&mut nonce_bytes)
+        .map_err(|err| ShieldError::Io(std::io::Error::other(err.to_string())))?;
+    let mut nonce = String::with_capacity(16);
+    for b in nonce_bytes {
+        let _ = write!(&mut nonce, "{b:02x}");
+    }
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 fn validate_relative_source_path(label: &str, src: &str) -> Result<PathBuf> {
