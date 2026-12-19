@@ -763,3 +763,40 @@ harnesses = ["claude"]
     .unwrap_err();
     assert!(err.to_string().contains(".claude/settings.json"));
 }
+
+#[test]
+fn test_merge_rejects_non_array_entry_hooks() {
+    let cfg = ananas_shield::config::ShieldConfig::from_toml(
+        r#"schema_version = 1
+harnesses = ["claude", "gemini"]
+"#,
+    )
+    .unwrap();
+
+    for bad_value in [r#""invalid""#, r#"{"a":1}"#, "null", "true"] {
+        let claude_raw =
+            format!(r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":{bad_value}}}]}}}}"#);
+        let err = merge_claude_settings(Some(&claude_raw), &cfg, false).unwrap_err();
+        assert!(
+            matches!(err, ananas_shield::error::ShieldError::Config(_)),
+            "expected Config error for claude hooks={bad_value}, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("hooks.PreToolUse[].hooks"),
+            "unexpected error message: {err}"
+        );
+
+        let gemini_raw = format!(
+            r#"{{"hooks":{{"BeforeTool":[{{"matcher":"run_shell_command","hooks":{bad_value}}}]}}}}"#
+        );
+        let err = merge_gemini_settings(Some(&gemini_raw), &cfg, false).unwrap_err();
+        assert!(
+            matches!(err, ananas_shield::error::ShieldError::Config(_)),
+            "expected Config error for gemini hooks={bad_value}, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("hooks.BeforeTool[].hooks"),
+            "unexpected error message: {err}"
+        );
+    }
+}

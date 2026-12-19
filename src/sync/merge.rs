@@ -357,14 +357,21 @@ fn prune_and_append_hooks(
                 let mut kept = Vec::with_capacity(entries.len());
                 for entry in entries {
                     if let Value::Object(mut obj) = entry {
-                        if let Some(Value::Array(handlers)) = obj.remove("hooks") {
-                            let kept_handlers: Vec<Value> = handlers
-                                .into_iter()
-                                .filter(|h| !is_managed_handler(h))
-                                .collect();
-                            if !kept_handlers.is_empty() {
-                                obj.insert("hooks".to_owned(), Value::Array(kept_handlers));
-                                kept.push(Value::Object(obj));
+                        if let Some(hooks_val) = obj.get("hooks") {
+                            if !hooks_val.is_array() {
+                                return Err(ShieldError::Config(format!(
+                                    "{label}: expected \"hooks.{event}[].hooks\" to be a JSON array"
+                                )));
+                            }
+                            if let Some(Value::Array(handlers)) = obj.remove("hooks") {
+                                let kept_handlers: Vec<Value> = handlers
+                                    .into_iter()
+                                    .filter(|h| !is_managed_handler(h))
+                                    .collect();
+                                if !kept_handlers.is_empty() {
+                                    obj.insert("hooks".to_owned(), Value::Array(kept_handlers));
+                                    kept.push(Value::Object(obj));
+                                }
                             }
                         } else {
                             let restored = Value::Object(obj);
