@@ -7,8 +7,8 @@ Single static Rust (`x86_64-unknown-linux-musl`) binary providing cross-harness 
 `ananas-shield` owns the repo-agnostic agent-harness layer:
 
 - Deterministic generation and structural merge of per-harness configs, instructions, rules, hooks, and MCP configs from `.agents/shield.toml`.
-- Cross-harness deterministic hook guards (`no_stash`, `no_noverify`, `verify_gate`, `stop_verify`, `governed_write`, `governed_err`, and optional `session_start`).
-- `HEAD^{tree}`-bound verification and prose-review stamps.
+- Cross-harness deterministic hook guards (`no_stash`, `no_noverify`, `spec_gate`, `verify_gate`, `stop_verify`, `governed_write`, `governed_err`, and optional `session_start`).
+- `HEAD^{tree}`-bound verification, prose-review, and spec-review stamps, plus content-bound step-spec design-review stamps.
 - Language-agnostic stdio MCP read-before-edit governance driven by `.agents/governance.toml`.
 
 Sibling repositories own everything outside that layer:
@@ -40,9 +40,13 @@ cargo install --path . --root ~/.local --locked
 
 - `ananas-shield --version`: Prints the binary version.
 - `ananas-shield sync [--check] [--root <dir>]`: Renders and structurally merges managed harness files from `.agents/shield.toml`. Preserves unrelated keys, hooks, and MCP servers in existing JSON files; `--check` reports drift without writing.
-- `ananas-shield hook <guard> [--harness <claude|gemini|antigravity>]`: Reads hook JSON on stdin and enforces `no_stash`, `no_noverify`, `verify_gate`, `stop_verify`, `governed_write`, `governed_err`, or `session_start`. Auto-detects the harness when `--harness` is omitted.
-- `ananas-shield verify [--base <ref>] [--allow-dirty] [--root <dir>]`: Runs `[verify].commands`, checks changed paths against `[verify].prose_paths`, and writes `verify/<tree_sha>.json` atomically. Refuses uncommitted tracked changes unless `--allow-dirty` is passed (dirty stamps are not accepted by `verify_gate` or `stop_verify`).
+- `ananas-shield hook <guard> [--harness <claude|gemini|antigravity>]`: Reads hook JSON on stdin and enforces `no_stash`, `no_noverify`, `spec_gate`, `verify_gate`, `stop_verify`, `governed_write`, `governed_err`, or `session_start`. Auto-detects the harness when `--harness` is omitted.
+- `ananas-shield verify [--base <ref>] [--allow-dirty] [--root <dir>]`: Runs `[verify].commands`, checks changed paths against `[verify].prose_paths`, validates step specs and design stamps when `[spec].enabled = true`, and writes `verify/<tree_sha>.json` atomically. Refuses uncommitted tracked changes unless `--allow-dirty` is passed (dirty stamps are not accepted by `verify_gate` or `stop_verify`).
 - `ananas-shield review-stamp (--verdict <pass|fail> | --verdict-file <path>) [--reviewer <name>] [--root <dir>]`: Records `review/<tree_sha>.json` bound to `HEAD^{tree}` (default reviewer: `humanizer`). `--verdict-file` reads a `VERDICT: pass|fail` line and optional `TREE_SHA:` line.
+- `ananas-shield spec-init <path> [--small <why>] [--root <dir>]`: Scaffolds a new step spec file with YAML frontmatter and canonical `## 0.`..`## 15.` headings (or sections `0, 1, 2, 6, 12, 14` in small mode). Refuses to overwrite existing files.
+- `ananas-shield spec-check (<path> | --changed [--base <ref>]) [--verify-tests] [--root <dir>]`: Validates step-spec structure, LF endings, mandatory sections, and STRIDE coverage. `--verify-tests` checks section 6 `test:` markers against `spec.test_paths`; `--changed` runs stateless CI validation from git without reading `agent-state/`.
+- `ananas-shield design-stamp <spec> (--verdict <pass|fail> --model <name> | --verdict-file <path> [--model <name>]) [--reviewer <name>] [--root <dir>]`: Runs pre-build `spec-check` and records `design/<spec_sha256>.json` bound to the spec file's SHA-256 hash (default reviewer: `design-reviewer`). `--verdict-file` requires `VERDICT:` and `SPEC_SHA256:` lines, plus `MODEL:` unless `--model` is passed.
+- `ananas-shield spec-review-stamp (--verdict <pass|fail> | --verdict-file <path>) [--reviewer <name>] [--base <ref>] [--root <dir>]`: Records `spec-review/<tree_sha>.json` bound to `HEAD^{tree}` and active changed specs (default reviewer: `spec-reviewer`). `--verdict-file` reads a `VERDICT:` line and optional `TREE_SHA:` / `SPEC_SHA256:` lines.
 - `ananas-shield governance-mcp [--root <dir>]`: Runs the stdio JSON-RPC 2.0 MCP server exposing `get_docs`, `get_file`, `patch_file`, `locate`, and `find_files`. Supports `GOVERNANCE_ROOT` and `GOVERNANCE_ROTATION_SECONDS` environment overrides.
 
 ## Configuration
@@ -53,9 +57,10 @@ Requires top-level `schema_version = 1`. Unknown fields are rejected. Sections:
 
 - `harnesses`: Non-empty subset of `["claude", "gemini", "antigravity"]`.
 - `[instructions]`: Exactly one of `source` (repo-relative path) or inline `content`, emitted to `AGENTS.md` and (when `"claude"` is in `harnesses`) imported via `@AGENTS.md` in `CLAUDE.md` (with optional `claude_extra`).
-- `[hooks]`: Boolean toggles `no_stash`, `no_noverify`, `verify_gate`, `stop_verify` (each defaults to `true`), `governed_write`, `governed_err` (each defaults to effective `governance.enabled`; `governed_err` is emitted for Claude and Gemini only), plus optional `session_start_compact` (omitting it emits no `SessionStart` hook).
+- `[hooks]`: Boolean toggles `no_stash`, `no_noverify`, `verify_gate`, `stop_verify` (each defaults to `true`), `governed_write`, `governed_err` (each defaults to effective `governance.enabled`; `governed_err` is emitted for Claude and Gemini only), `spec_gate` (defaults to `spec.enabled`), plus optional `session_start_compact` (omitting it emits no `SessionStart` hook).
 - `[verify]`: `base_branch` (default `"main"`), `commands`, `prose_gate` (default `true`), and `prose_paths` (default `["*.md", "**/*.md", "docs/**"]`).
 - `[governance]`: `enabled` (defaults to whether `config` exists), `config` (repo-relative path, default `".agents/governance.toml"`), and `emit_mcp_config` (defaults to effective `governance.enabled`).
+- `[spec]`: Opt-in step-spec enforcement (`enabled = false` by default), optional `addendum_source` or `addendum_content` (at most one, rendered into `.agents/step-spec-template.md` on `sync`), `spec_paths` (default `["docs/specs/**/*.md"]`, separate from Baton's `docs/plans/**/*.md` checkbox plans), `always_require_paths` (globs that always require a `mode: full` spec), `test_paths`, and `check_invariant_tests` (default `false`). When enabled, `spec_paths` and `.agents/step-spec-template.md` are excluded from `prose_gate`.
 - `[worktree]`: Optional `include` entries emitted to `.worktreeinclude` only when non-empty.
 - `[[rules]]`: Scoped rules (`id`, `trigger` in `glob | always_on | model_decision | manual`, `paths`, `description`, `source` or `content`) compiled to `.claude/rules/<id>.md` (`glob`, `always_on`) and `.agents/rules/<id>.md` (all triggers).
 
@@ -72,7 +77,7 @@ Requires top-level `schema_version = 1`, with optional `rotation_seconds` (defau
 - Builds as a single static `x86_64-unknown-linux-musl` binary with no Python or external runtime dependencies.
 - Generated hook entries invoke `ananas-shield hook <guard> --harness <name>` directly without `bash -c` or hardcoded host paths, so configs work unchanged in host checkouts and `/home/baton-run/chats/...` worktrees.
 - Hook handlers resolve repository root from stdin `cwd` first (required by Antigravity, which launches hooks from `.agents/`).
-- Verification and review stamps write to `<git-common-dir>/agent-state/{verify,review}/<tree_sha>.json`, staying invisible to `git status` and safe across concurrent worktrees. If `.git/` is read-only (as in Antigravity's sandbox), storage falls back to `<worktree>/.tmp/agent-state/`. Each stamp directory retains at most 32 entries.
+- Verification, prose-review, spec-review, and design-review stamps write to `<git-common-dir>/agent-state/{verify,review,spec-review,design}/`, staying invisible to `git status` and safe across concurrent worktrees. If `.git/` is read-only (as in Antigravity's sandbox), storage falls back to `<worktree>/.tmp/agent-state/`. Each tree-keyed directory retains at most 32 entries, and `design/` retains at most 128 entries.
 - Inside `sbx`, `governance-mcp` is an in-VM discipline guardrail against agent mistakes, not a host security boundary.
 
 ## Development
