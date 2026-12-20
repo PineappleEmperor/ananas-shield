@@ -400,7 +400,8 @@ fn format_gemini(guard: HookGuard, outcome: GuardOutcome) -> String {
             HookGuard::NoStash
             | HookGuard::NoNoverify
             | HookGuard::VerifyGate
-            | HookGuard::GovernedWrite,
+            | HookGuard::GovernedWrite
+            | HookGuard::SpecGate,
             GuardOutcome::Allow,
         ) => json!({ "decision": "allow" }),
         (
@@ -431,6 +432,7 @@ fn format_antigravity(guard: HookGuard, outcome: GuardOutcome) -> String {
             | HookGuard::NoNoverify
             | HookGuard::VerifyGate
             | HookGuard::GovernedWrite
+            | HookGuard::SpecGate
             | HookGuard::StopVerify,
             GuardOutcome::Allow,
         ) => json!({ "decision": "allow" }),

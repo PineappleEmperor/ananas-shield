@@ -6,9 +6,12 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{SCHEMA_VERSION, ShieldConfig};
+use crate::config::{SCHEMA_VERSION, ShieldConfig, compile_globset};
 use crate::error::{Result, ShieldError};
 use crate::git::{GitRepo, StampKind, StateStore};
+use crate::spec::{
+    DesignStamp, STEP_SPEC_TEMPLATE_PATH, SpecBinding, SpecMode, collect_head_spec_bindings,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyStamp {
@@ -24,6 +27,12 @@ pub struct VerifyStamp {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub dirty: bool,
+    #[serde(default)]
+    pub spec_enabled: bool,
+    #[serde(default)]
+    pub non_spec_changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub specs: Vec<SpecBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,13 +101,87 @@ pub fn run_verify(
         .unwrap_or(&config.verify.base_branch)
         .to_owned();
     let changed = repo.changed_files_since(base_override, &config.verify.base_branch)?;
+    let spec_matcher = if config.spec.enabled {
+        Some(compile_globset("spec.spec_paths", &config.spec.spec_paths)?)
+    } else {
+        None
+    };
+
     let matcher = build_prose_matcher(&config.verify.prose_paths)?;
     let mut prose_files: Vec<String> = changed
-        .into_iter()
-        .filter(|path| matcher.is_match(path))
+        .iter()
+        .filter(|path| {
+            if let Some(ref sm) = spec_matcher
+                && (sm.is_match(path.as_str()) || path.as_str() == STEP_SPEC_TEMPLATE_PATH)
+            {
+                return false;
+            }
+            matcher.is_match(path.as_str())
+        })
+        .cloned()
         .collect();
     prose_files.sort();
     prose_files.dedup();
+
+    let (non_spec_changed, specs) = if config.spec.enabled {
+        let changed_amcr =
+            repo.changed_files_filtered(base_override, &config.verify.base_branch, Some("AMCR"))?;
+        let non_spec_files: Vec<&str> = changed
+            .iter()
+            .map(String::as_str)
+            .filter(|p| {
+                *p != STEP_SPEC_TEMPLATE_PATH
+                    && spec_matcher.as_ref().is_none_or(|sm| !sm.is_match(*p))
+            })
+            .collect();
+        let has_non_spec = !non_spec_files.is_empty();
+
+        // Always run pre-build structural spec-check on touched specs; run --verify-tests
+        // only post-build when non-spec files are also changed.
+        let run_test_check = has_non_spec && config.spec.check_invariant_tests;
+        let bindings =
+            collect_head_spec_bindings(&repo, &config.spec, &changed_amcr, run_test_check)?;
+
+        if has_non_spec {
+            let always_matcher = compile_globset(
+                "spec.always_require_paths",
+                &config.spec.always_require_paths,
+            )?;
+            let always_hits: Vec<&str> = non_spec_files
+                .iter()
+                .copied()
+                .filter(|p| always_matcher.is_match(*p))
+                .collect();
+            if !always_hits.is_empty() && !bindings.iter().any(|b| b.mode == SpecMode::Full) {
+                return Err(ShieldError::CommandFailed(format!(
+                    "changed file(s) matching spec.always_require_paths ({}) require a mode: full step spec under {:?}",
+                    always_hits.join(", "),
+                    config.spec.spec_paths
+                )));
+            }
+
+            let store = StateStore::for_repo(&repo);
+            for binding in &bindings {
+                let design_ok = matches!(
+                    store.read_json::<DesignStamp>(StampKind::Design, &binding.sha256),
+                    Ok(Some(stamp))
+                        if stamp.schema_version == SCHEMA_VERSION
+                            && stamp.spec_sha256 == binding.sha256
+                            && stamp.verdict == "pass"
+                );
+                if !design_ok {
+                    return Err(ShieldError::CommandFailed(format!(
+                        "missing or failing design-stamp for {} (sha256: {}); run design review and record it with `ananas-shield design-stamp`",
+                        binding.path, binding.sha256
+                    )));
+                }
+            }
+        }
+
+        (has_non_spec, bindings)
+    } else {
+        (false, Vec::new())
+    };
 
     let prose_changed = !prose_files.is_empty();
     let prose_gate_enabled = config.verify.prose_gate;
@@ -115,6 +198,9 @@ pub fn run_verify(
         commands: config.verify.commands,
         base_branch: Some(effective_base),
         dirty: initially_dirty || post_dirty,
+        spec_enabled: config.spec.enabled,
+        non_spec_changed,
+        specs,
     };
 
     StateStore::for_repo(&repo).write_json(StampKind::Verify, &tree_sha, &stamp)?;

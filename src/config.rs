@@ -14,6 +14,7 @@ const DEFAULT_BASE_BRANCH: &str = "main";
 const DEFAULT_GOVERNANCE_CONFIG: &str = ".agents/governance.toml";
 const DEFAULT_ROTATION_SECONDS: u64 = 3600;
 const DEFAULT_PROSE_PATHS: &[&str] = &["*.md", "**/*.md", "docs/**"];
+const DEFAULT_SPEC_PATHS: &[&str] = &["docs/specs/**/*.md"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +46,8 @@ pub struct ShieldConfig {
     pub verify: VerifyConfig,
     #[serde(default)]
     pub governance: GovernanceSection,
+    #[serde(default)]
+    pub spec: SpecConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
     #[serde(default)]
@@ -113,6 +116,29 @@ impl ShieldConfig {
         }
 
         validate_relative_path("governance", "config", &self.governance.config)?;
+
+        if self.spec.addendum_source.is_some() && self.spec.addendum_content.is_some() {
+            return Err(ShieldError::Config(
+                "spec: set at most one of addendum_source or addendum_content, not both".to_owned(),
+            ));
+        }
+        if let Some(src) = self.spec.addendum_source.as_deref() {
+            validate_relative_path("spec", "addendum_source", src)?;
+        }
+        if self.spec.enabled && self.spec.spec_paths.is_empty() {
+            return Err(ShieldError::Config(
+                "spec.spec_paths must not be empty when spec.enabled = true".to_owned(),
+            ));
+        }
+        for pattern in &self.spec.spec_paths {
+            validate_glob("spec.spec_paths", pattern)?;
+        }
+        for pattern in &self.spec.always_require_paths {
+            validate_glob("spec.always_require_paths", pattern)?;
+        }
+        for pattern in &self.spec.test_paths {
+            validate_glob("spec.test_paths", pattern)?;
+        }
 
         let mut seen_rule_ids = HashSet::new();
         for rule in &self.rules {
@@ -192,6 +218,8 @@ pub struct HooksConfig {
     #[serde(default)]
     pub governed_err: Option<bool>,
     #[serde(default)]
+    pub spec_gate: Option<bool>,
+    #[serde(default)]
     pub session_start_compact: Option<String>,
 }
 
@@ -204,6 +232,7 @@ impl Default for HooksConfig {
             stop_verify: true,
             governed_write: None,
             governed_err: None,
+            spec_gate: None,
             session_start_compact: None,
         }
     }
@@ -216,6 +245,10 @@ impl HooksConfig {
 
     pub fn effective_governed_err(&self, gov_enabled: bool) -> bool {
         self.governed_err.unwrap_or(gov_enabled)
+    }
+
+    pub fn effective_spec_gate(&self, spec_enabled: bool) -> bool {
+        self.spec_gate.unwrap_or(spec_enabled)
     }
 }
 
@@ -282,6 +315,39 @@ impl GovernanceSection {
 
     pub fn effective_emit_mcp_config(&self, gov_enabled: bool) -> bool {
         self.emit_mcp_config.unwrap_or(gov_enabled)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub addendum_source: Option<String>,
+    #[serde(default)]
+    pub addendum_content: Option<String>,
+    #[serde(default = "default_spec_paths")]
+    pub spec_paths: Vec<String>,
+    #[serde(default)]
+    pub always_require_paths: Vec<String>,
+    #[serde(default)]
+    pub test_paths: Vec<String>,
+    #[serde(default)]
+    pub check_invariant_tests: bool,
+}
+
+impl Default for SpecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            addendum_source: None,
+            addendum_content: None,
+            spec_paths: default_spec_paths(),
+            always_require_paths: Vec::new(),
+            test_paths: Vec::new(),
+            check_invariant_tests: false,
+        }
     }
 }
 
@@ -538,6 +604,20 @@ fn default_prose_paths() -> Vec<String> {
         .iter()
         .map(|s| (*s).to_owned())
         .collect()
+}
+
+fn default_spec_paths() -> Vec<String> {
+    DEFAULT_SPEC_PATHS.iter().map(|s| (*s).to_owned()).collect()
+}
+
+pub(crate) fn compile_globset(label: &str, patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        builder.add(validate_glob(label, pattern)?);
+    }
+    builder
+        .build()
+        .map_err(|err| ShieldError::Config(format!("{label}: failed to compile globset: {err}")))
 }
 
 fn is_valid_rule_id(id: &str) -> bool {

@@ -70,6 +70,81 @@ pub enum Command {
         #[arg(long)]
         root: Option<PathBuf>,
     },
+    /// Scaffold a new step spec file from the canonical 0-15 template.
+    SpecInit {
+        /// Repository-relative path for the new spec file (must not already exist).
+        path: PathBuf,
+        /// Initialize in small-step mode (sections 0, 1, 2, 6, 12, 14) with a reason.
+        #[arg(long, value_name = "WHY")]
+        small: Option<String>,
+        /// Override repository root directory.
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Validate a step spec file or all changed specs on the current branch.
+    SpecCheck {
+        /// Path to a single spec file to validate.
+        #[arg(conflicts_with = "changed", required_unless_present = "changed")]
+        path: Option<PathBuf>,
+        /// Validate all changed specs on the current branch (stateless CI mode).
+        #[arg(long, conflicts_with = "path", required_unless_present = "path")]
+        changed: bool,
+        /// Override base ref when using --changed.
+        #[arg(long, requires = "changed")]
+        base: Option<String>,
+        /// Verify that test markers declared in section 6 exist in tracked test files.
+        #[arg(long)]
+        verify_tests: bool,
+        /// Override repository root directory.
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Record a design-review stamp bound to a step spec file's SHA-256 hash.
+    DesignStamp {
+        /// Path to the step spec file.
+        spec: PathBuf,
+        /// Verdict value ("pass" or "fail").
+        #[arg(
+            long,
+            conflicts_with = "verdict_file",
+            required_unless_present = "verdict_file"
+        )]
+        verdict: Option<String>,
+        /// Path to a file containing VERDICT, SPEC_SHA256, and MODEL lines.
+        #[arg(long, conflicts_with = "verdict", required_unless_present = "verdict")]
+        verdict_file: Option<PathBuf>,
+        /// Model name that performed the design review (required with --verdict).
+        #[arg(long)]
+        model: Option<String>,
+        /// Reviewer name stored in the stamp.
+        #[arg(long, default_value = "design-reviewer")]
+        reviewer: String,
+        /// Override repository root directory.
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Record a post-build spec-review stamp bound to HEAD^{tree} and active specs.
+    SpecReviewStamp {
+        /// Verdict value ("pass" or "fail").
+        #[arg(
+            long,
+            conflicts_with = "verdict_file",
+            required_unless_present = "verdict_file"
+        )]
+        verdict: Option<String>,
+        /// Path to a file containing VERDICT and optional TREE_SHA / SPEC_SHA256 lines.
+        #[arg(long, conflicts_with = "verdict", required_unless_present = "verdict")]
+        verdict_file: Option<PathBuf>,
+        /// Reviewer name stored in the stamp.
+        #[arg(long, default_value = "spec-reviewer")]
+        reviewer: String,
+        /// Override base ref for active spec detection.
+        #[arg(long)]
+        base: Option<String>,
+        /// Override repository root directory.
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -86,6 +161,8 @@ pub enum HookGuard {
     GovernedWrite,
     #[value(name = "governed_err")]
     GovernedErr,
+    #[value(name = "spec_gate")]
+    SpecGate,
     #[value(name = "session_start")]
     SessionStart,
 }
