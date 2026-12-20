@@ -6,6 +6,7 @@ pub mod governance;
 pub mod hook;
 pub(crate) mod path;
 pub mod shell;
+pub mod spec;
 pub mod sync;
 pub mod verify;
 
@@ -74,6 +75,80 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::GovernanceMcp { root } => governance::mcp::run_governance_mcp(root.as_deref()),
+        Command::SpecInit { path, small, root } => {
+            let repo_root = resolve_repo_root(root)?;
+            let created = spec::run_spec_init(&repo_root, &path, small.as_deref())?;
+            println!("created step spec {}", created.display());
+            Ok(())
+        }
+        Command::SpecCheck {
+            path,
+            changed,
+            base,
+            verify_tests,
+            root,
+        } => {
+            let repo_root = resolve_repo_root(root)?;
+            if changed {
+                let specs =
+                    spec::run_spec_check_changed(&repo_root, base.as_deref(), verify_tests)?;
+                println!("checked {} changed step spec(s)", specs.len());
+            } else if let Some(spec_path) = path {
+                let parsed = spec::run_spec_check(&repo_root, &spec_path, verify_tests)?;
+                println!(
+                    "spec ok: {} (mode: {:?}, sha256: {})",
+                    parsed.path, parsed.mode, parsed.sha256
+                );
+            }
+            Ok(())
+        }
+        Command::DesignStamp {
+            spec: spec_path,
+            verdict,
+            verdict_file,
+            model,
+            reviewer,
+            root,
+        } => {
+            let repo_root = resolve_repo_root(root)?;
+            let stamp = spec::run_design_stamp(
+                &repo_root,
+                &spec_path,
+                verdict.as_deref(),
+                verdict_file.as_deref(),
+                model.as_deref(),
+                &reviewer,
+            )?;
+            println!(
+                "recorded design-stamp {} for {} (sha256: {}, model: {}, reviewer: {})",
+                stamp.verdict, stamp.spec_path, stamp.spec_sha256, stamp.model, stamp.reviewer
+            );
+            Ok(())
+        }
+        Command::SpecReviewStamp {
+            verdict,
+            verdict_file,
+            reviewer,
+            base,
+            root,
+        } => {
+            let repo_root = resolve_repo_root(root)?;
+            let stamp = spec::run_spec_review_stamp(
+                &repo_root,
+                verdict.as_deref(),
+                verdict_file.as_deref(),
+                &reviewer,
+                base.as_deref(),
+            )?;
+            println!(
+                "recorded spec-review-stamp {} for tree {} ({} spec(s), reviewer: {})",
+                stamp.verdict,
+                stamp.tree_sha,
+                stamp.specs.len(),
+                stamp.reviewer
+            );
+            Ok(())
+        }
     }
 }
 

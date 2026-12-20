@@ -1141,20 +1141,49 @@ fn test_state_store_prefers_newer_fallback_and_rejects_symlink_dir() {
         .set_modified(old_time)
         .unwrap();
 
-    // Write newer stamp directly into fallback (simulating read-only primary fallback write).
+    // Write newer stamp directly into fallback.
     let fb_dir = fallback.join("review");
     std::fs::create_dir_all(&fb_dir).unwrap();
     let fb_path = fb_dir.join(format!("{sha}.json"));
     std::fs::write(&fb_path, serde_json::to_vec_pretty(&new_stamp).unwrap()).unwrap();
 
-    let loaded = store
+    // When primary is writable, fallback must NOT override an existing primary stamp.
+    let loaded_writable = store
         .read_json::<TestStamp>(StampKind::Review, sha)
         .unwrap()
         .unwrap();
     assert!(
-        loaded.ok,
-        "expected newer fallback stamp to win over stale primary"
+        !loaded_writable.ok,
+        "writable primary stamp must not be overridden by newer fallback"
     );
+
+    // When primary is read-only (e.g. sandboxed ROFS), newer fallback wins over stale primary.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let primary_review = primary.join("review");
+        std::fs::set_permissions(&primary_review, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_probe = primary_review.join(".ro-probe");
+        let ro_enforced = match std::fs::write(&ro_probe, "x") {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
+            Ok(()) => {
+                let _ = std::fs::remove_file(&ro_probe);
+                false
+            }
+            Err(_) => false,
+        };
+        if ro_enforced {
+            let loaded_ro = store
+                .read_json::<TestStamp>(StampKind::Review, sha)
+                .unwrap()
+                .unwrap();
+            assert!(
+                loaded_ro.ok,
+                "expected newer fallback stamp to win when primary is read-only"
+            );
+        }
+        std::fs::set_permissions(&primary_review, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     // Symlinked state dir must be refused.
     #[cfg(unix)]

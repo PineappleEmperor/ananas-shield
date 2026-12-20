@@ -270,6 +270,9 @@ fn shell_guard_handlers(cfg: &ShieldConfig, harness: &str, include_verify: bool)
     if cfg.hooks.no_noverify {
         handlers.push(hook_handler("no_noverify", harness));
     }
+    if cfg.hooks.effective_spec_gate(cfg.spec.enabled) {
+        handlers.push(hook_handler("spec_gate", harness));
+    }
     if include_verify && cfg.hooks.verify_gate {
         handlers.push(hook_handler("verify_gate", harness));
     }

@@ -140,6 +140,9 @@ fn write_verify_stamp(repo: &GitRepo, tree_sha: &str, prose_changed: bool, prose
         commands: vec!["true".to_owned()],
         base_branch: Some("main".to_owned()),
         dirty: false,
+        spec_enabled: false,
+        non_spec_changed: false,
+        specs: vec![],
     };
     StateStore::for_repo(repo)
         .write_json(StampKind::Verify, tree_sha, &stamp)
@@ -456,6 +459,9 @@ fn test_verify_gate_blocks_and_allows_across_harnesses_and_fallback() {
         commands: vec!["true".to_owned()],
         base_branch: Some("main".to_owned()),
         dirty: false,
+        spec_enabled: false,
+        non_spec_changed: false,
+        specs: vec![],
     };
     StateStore::for_repo(&repo)
         .write_json(StampKind::Verify, &head_tree, &stale_stamp)
@@ -1598,6 +1604,9 @@ fn test_verify_gate_chdir_non_head_ref_dirty_and_base_mismatch() {
         commands: vec!["true".to_owned()],
         base_branch: Some("main".to_owned()),
         dirty: true,
+        spec_enabled: false,
+        non_spec_changed: false,
+        specs: vec![],
     };
     StateStore::for_repo(&repo)
         .write_json(StampKind::Verify, &main_tree, &dirty_stamp)

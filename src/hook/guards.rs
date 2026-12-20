@@ -1,11 +1,16 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::cli::HookGuard;
-use crate::config::{GovernanceConfig, Harness, SCHEMA_VERSION, ShieldConfig};
+use crate::config::{GovernanceConfig, Harness, SCHEMA_VERSION, ShieldConfig, compile_globset};
 use crate::git::{GitRepo, StampKind, StateStore};
 use crate::hook::{GuardOutcome, HookInput};
 use crate::path::{rel_posix, resolve_path_freely};
 use crate::shell::{DetailedGitInvocation, detailed_git_invocations};
+use crate::spec::{
+    DesignStamp, MAX_SPEC_BYTES, STEP_SPEC_TEMPLATE_PATH, SpecMode, SpecReviewStamp,
+    check_spec_content, run_spec_check, spec_sha256,
+};
 use crate::verify::{ReviewStamp, VerifyStamp};
 
 const COMMIT_VALUE_LONG_FLAGS: &[&str] = &[
@@ -41,6 +46,7 @@ pub fn evaluate(guard: HookGuard, input: &HookInput) -> GuardOutcome {
         HookGuard::StopVerify => eval_stop_verify(input),
         HookGuard::GovernedWrite => eval_governed_write(input),
         HookGuard::GovernedErr => eval_governed_err(input),
+        HookGuard::SpecGate => eval_spec_gate(input),
         HookGuard::SessionStart => eval_session_start(input),
     }
 }
@@ -385,6 +391,448 @@ fn first_non_flag(args: &[String]) -> Option<&str> {
         .find(|arg| !arg.starts_with('-'))
 }
 
+fn eval_spec_gate(input: &HookInput) -> GuardOutcome {
+    let Some(cmd) = input.shell_command.as_deref() else {
+        return GuardOutcome::Allow;
+    };
+    let base_cwd = input.tool_cwd.as_deref().unwrap_or(&input.cwd);
+    let mut saw_index_mutation = false;
+
+    for inv in detailed_git_invocations(cmd) {
+        if matches!(
+            inv.subcommand.as_str(),
+            "add" | "stage" | "rm" | "mv" | "reset" | "restore"
+        ) {
+            saw_index_mutation = true;
+            continue;
+        }
+        if inv.subcommand != "commit" {
+            continue;
+        }
+        let target_dir = apply_chdirs(base_cwd, &inv.chdirs);
+        let Ok(repo) = GitRepo::discover(&target_dir) else {
+            continue;
+        };
+        let cfg = match ShieldConfig::load_optional(&repo.toplevel) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => continue,
+            Err(err) => {
+                return GuardOutcome::Deny(format!(
+                    "Shield configuration error ({err}); fix .agents/shield.toml before committing."
+                ));
+            }
+        };
+        if !cfg.spec.enabled {
+            continue;
+        }
+        if saw_index_mutation {
+            return GuardOutcome::Deny(
+                "Do not chain git index-mutating commands (add/stage/rm/mv/reset/restore) with `git commit` when [spec].enabled = true; stage changes first, then run `git commit` in a separate command so `spec_gate` can inspect the staged index."
+                    .to_owned(),
+            );
+        }
+
+        let Ok(spec_matcher) = compile_globset("spec.spec_paths", &cfg.spec.spec_paths) else {
+            return GuardOutcome::Deny(
+                "Invalid spec.spec_paths configuration; refusing commit.".to_owned(),
+            );
+        };
+        let Ok(always_matcher) =
+            compile_globset("spec.always_require_paths", &cfg.spec.always_require_paths)
+        else {
+            return GuardOutcome::Deny(
+                "Invalid spec.always_require_paths configuration; refusing commit.".to_owned(),
+            );
+        };
+
+        let commit_mode = analyze_commit_args(&inv.args);
+        let reads_wt = commit_mode.reads_worktree();
+        let only_mode = commit_mode.is_only_mode();
+
+        let staged_all = match repo.staged_files(None) {
+            Ok(v) => v,
+            Err(err) => {
+                return GuardOutcome::Deny(format!(
+                    "Failed to inspect staged files before commit ({err}); refusing commit."
+                ));
+            }
+        };
+        let staged_amcr = match repo.staged_files(Some("AMCR")) {
+            Ok(v) => v,
+            Err(err) => {
+                return GuardOutcome::Deny(format!(
+                    "Failed to inspect staged specs before commit ({err}); refusing commit."
+                ));
+            }
+        };
+        let staged_deleted: BTreeSet<String> = match repo.staged_files(Some("D")) {
+            Ok(v) => v.into_iter().collect(),
+            Err(err) => {
+                return GuardOutcome::Deny(format!(
+                    "Failed to inspect staged deletions before commit ({err}); refusing commit."
+                ));
+            }
+        };
+        let branch_all = match repo.changed_files_filtered(None, &cfg.verify.base_branch, None) {
+            Ok(v) => v,
+            Err(err) => {
+                return GuardOutcome::Deny(format!(
+                    "Failed to inspect branch changes before commit ({err}); refusing commit."
+                ));
+            }
+        };
+        let branch_amcr =
+            match repo.changed_files_filtered(None, &cfg.verify.base_branch, Some("AMCR")) {
+                Ok(v) => v,
+                Err(err) => {
+                    return GuardOutcome::Deny(format!(
+                        "Failed to inspect branch specs before commit ({err}); refusing commit."
+                    ));
+                }
+            };
+
+        let (wt_all, wt_amcr, wt_deleted) = if reads_wt {
+            let wt_all = match repo.modified_tracked_files(None) {
+                Ok(v) => v,
+                Err(err) => {
+                    return GuardOutcome::Deny(format!(
+                        "Failed to inspect working-tree changes before commit ({err}); refusing commit."
+                    ));
+                }
+            };
+            let wt_amcr: BTreeSet<String> = match repo.modified_tracked_files(Some("AMCR")) {
+                Ok(v) => v.into_iter().collect(),
+                Err(err) => {
+                    return GuardOutcome::Deny(format!(
+                        "Failed to inspect working-tree specs before commit ({err}); refusing commit."
+                    ));
+                }
+            };
+            let wt_deleted: BTreeSet<String> = match repo.modified_tracked_files(Some("D")) {
+                Ok(v) => v.into_iter().collect(),
+                Err(err) => {
+                    return GuardOutcome::Deny(format!(
+                        "Failed to inspect working-tree deletions before commit ({err}); refusing commit."
+                    ));
+                }
+            };
+            (wt_all, wt_amcr, wt_deleted)
+        } else {
+            (Vec::new(), BTreeSet::new(), BTreeSet::new())
+        };
+
+        let mut all_paths: BTreeSet<String> = BTreeSet::new();
+        all_paths.extend(staged_all);
+        all_paths.extend(wt_all);
+        all_paths.extend(branch_all);
+
+        let cwd_rel = std::fs::canonicalize(&target_dir)
+            .ok()
+            .and_then(|canon_target| {
+                std::fs::canonicalize(&repo.toplevel)
+                    .ok()
+                    .and_then(|canon_root| rel_posix(&canon_root, &canon_target).ok())
+            });
+
+        let mut amcr_paths: BTreeSet<String> = BTreeSet::new();
+        amcr_paths.extend(branch_amcr);
+        if only_mode {
+            for rel in staged_amcr {
+                if pathspecs_cover_path(&commit_mode.pathspecs, cwd_rel.as_deref(), &rel) {
+                    amcr_paths.insert(rel);
+                }
+            }
+        } else {
+            amcr_paths.extend(staged_amcr);
+        }
+        if commit_mode.uses_all {
+            amcr_paths.extend(wt_amcr.iter().cloned());
+        } else {
+            for rel in &wt_amcr {
+                if pathspecs_cover_path(&commit_mode.pathspecs, cwd_rel.as_deref(), rel) {
+                    amcr_paths.insert(rel.clone());
+                }
+            }
+        }
+        for del in &staged_deleted {
+            amcr_paths.remove(del);
+        }
+        for del in &wt_deleted {
+            amcr_paths.remove(del);
+        }
+
+        let non_spec_files: Vec<&str> = all_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| *p != STEP_SPEC_TEMPLATE_PATH && !spec_matcher.is_match(*p))
+            .collect();
+
+        // Allow spec-only commits so specs can be committed and handed off for design review.
+        if non_spec_files.is_empty() {
+            continue;
+        }
+
+        let active_specs: Vec<&str> = amcr_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| spec_matcher.is_match(*p))
+            .collect();
+        let always_hits: Vec<&str> = non_spec_files
+            .iter()
+            .copied()
+            .filter(|p| always_matcher.is_match(*p))
+            .collect();
+
+        if active_specs.is_empty() && always_hits.is_empty() {
+            continue;
+        }
+
+        if !always_hits.is_empty() && active_specs.is_empty() {
+            return GuardOutcome::Deny(format!(
+                "Commit touches spec.always_require_paths ({}) without a mode: full step spec under {:?}; create one with `ananas-shield spec-init` and stamp it with `ananas-shield design-stamp` first.",
+                always_hits.join(", "),
+                cfg.spec.spec_paths
+            ));
+        }
+
+        let store = StateStore::for_repo(&repo);
+        let mut has_full_spec = false;
+        for spec_rel in &active_specs {
+            let wt_dirty = reads_wt && wt_amcr.contains(*spec_rel);
+            let spec_is_full = if commit_mode.uses_all && wt_dirty {
+                match validate_worktree_spec_and_stamp(&repo, &store, spec_rel) {
+                    Ok(mode) => mode == SpecMode::Full,
+                    Err(reason) => return GuardOutcome::Deny(reason),
+                }
+            } else if wt_dirty {
+                // With -i/-o/pathspecs, git may commit either the index blob or the
+                // working-tree file; validate both so neither can slip through unstamped.
+                let wt_mode = match validate_worktree_spec_and_stamp(&repo, &store, spec_rel) {
+                    Ok(mode) => mode,
+                    Err(reason) => return GuardOutcome::Deny(reason),
+                };
+                let idx_mode = match validate_index_spec_and_stamp(&repo, &store, spec_rel) {
+                    Ok(mode) => mode,
+                    Err(reason) => return GuardOutcome::Deny(reason),
+                };
+                wt_mode == SpecMode::Full && idx_mode == SpecMode::Full
+            } else {
+                match validate_index_spec_and_stamp(&repo, &store, spec_rel) {
+                    Ok(mode) => mode == SpecMode::Full,
+                    Err(reason) => return GuardOutcome::Deny(reason),
+                }
+            };
+            if spec_is_full {
+                has_full_spec = true;
+            }
+        }
+
+        if !always_hits.is_empty() && !has_full_spec {
+            return GuardOutcome::Deny(format!(
+                "Commit touches spec.always_require_paths ({}), which requires a mode: full step spec (mode: small is not allowed).",
+                always_hits.join(", ")
+            ));
+        }
+    }
+
+    GuardOutcome::Allow
+}
+
+fn validate_index_spec_and_stamp(
+    repo: &GitRepo,
+    store: &StateStore,
+    spec_rel: &str,
+) -> std::result::Result<SpecMode, String> {
+    let bytes = match repo.index_regular_blob(spec_rel, MAX_SPEC_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(format!(
+                "Step spec {spec_rel} is not present in the git index; stage a regular spec file and run `ananas-shield design-stamp` first."
+            ));
+        }
+        Err(err) => {
+            return Err(format!(
+                "Step spec {spec_rel} in git index is invalid ({err}); fix the spec and record `ananas-shield design-stamp` first."
+            ));
+        }
+    };
+    let content = String::from_utf8(bytes).map_err(|err| {
+        format!(
+            "Step spec {spec_rel} in git index is not valid UTF-8 ({err}); fix the spec and record `ananas-shield design-stamp` first."
+        )
+    })?;
+    let parsed = check_spec_content(spec_rel, &content).map_err(|err| {
+        format!(
+            "Step spec validation failed for staged {spec_rel} ({err}); fix the spec, stage it, and record `ananas-shield design-stamp` first."
+        )
+    })?;
+    verify_design_stamp_for_spec(store, spec_rel, &parsed.sha256)?;
+    Ok(parsed.mode)
+}
+
+fn validate_worktree_spec_and_stamp(
+    repo: &GitRepo,
+    store: &StateStore,
+    spec_rel: &str,
+) -> std::result::Result<SpecMode, String> {
+    let parsed = run_spec_check(&repo.toplevel, Path::new(spec_rel), false).map_err(|err| {
+        format!(
+            "Step spec validation failed before commit ({err}); fix the spec and record `ananas-shield design-stamp` first."
+        )
+    })?;
+    verify_design_stamp_for_spec(store, spec_rel, &parsed.sha256)?;
+    Ok(parsed.mode)
+}
+
+fn verify_design_stamp_for_spec(
+    store: &StateStore,
+    spec_rel: &str,
+    sha256: &str,
+) -> std::result::Result<(), String> {
+    let design_ok = matches!(
+        store.read_json::<DesignStamp>(StampKind::Design, sha256),
+        Ok(Some(stamp))
+            if stamp.schema_version == SCHEMA_VERSION
+                && stamp.spec_sha256 == sha256
+                && stamp.verdict == "pass"
+    );
+    if !design_ok {
+        return Err(format!(
+            "Missing or failing design-stamp for {spec_rel} (sha256: {sha256}); complete design review and run `ananas-shield design-stamp` before build commits."
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct CommitMode {
+    uses_all: bool,
+    uses_include: bool,
+    uses_only: bool,
+    has_pathspec_from_file: bool,
+    pathspecs: Vec<String>,
+}
+
+impl CommitMode {
+    fn reads_worktree(&self) -> bool {
+        self.uses_all
+            || self.uses_include
+            || self.uses_only
+            || self.has_pathspec_from_file
+            || !self.pathspecs.is_empty()
+    }
+
+    fn is_only_mode(&self) -> bool {
+        !self.uses_all
+            && !self.uses_include
+            && (self.uses_only || self.has_pathspec_from_file || !self.pathspecs.is_empty())
+    }
+}
+
+fn analyze_commit_args(args: &[String]) -> CommitMode {
+    let mut mode = CommitMode::default();
+    let mut idx = 0;
+    let mut after_double_dash = false;
+    while let Some(arg) = args.get(idx) {
+        if after_double_dash {
+            mode.pathspecs.push(arg.clone());
+            idx += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--all" {
+            mode.uses_all = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--include" {
+            mode.uses_include = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--only" {
+            mode.uses_only = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--pathspec-from-file" {
+            mode.has_pathspec_from_file = true;
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with("--pathspec-from-file=") {
+            mode.has_pathspec_from_file = true;
+            idx += 1;
+            continue;
+        }
+        if COMMIT_VALUE_LONG_FLAGS.contains(&arg.as_str()) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            idx += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let mut chars = arg[1..].chars();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'a' => mode.uses_all = true,
+                    'i' => mode.uses_include = true,
+                    'o' => mode.uses_only = true,
+                    'S' | 'u' => break,
+                    'm' | 'F' | 'C' | 'c' | 't' | 'U' => {
+                        if chars.as_str().is_empty() {
+                            consumes_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            idx += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        mode.pathspecs.push(arg.clone());
+        idx += 1;
+    }
+    mode
+}
+
+fn pathspecs_cover_path(pathspecs: &[String], cwd_rel: Option<&str>, rel_path: &str) -> bool {
+    let Some(prefix) = cwd_rel else {
+        return false;
+    };
+    pathspecs.iter().any(|raw| {
+        if raw.starts_with(':') || raw.starts_with('/') {
+            return false;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        if !prefix.is_empty() {
+            parts.extend(prefix.split('/').filter(|s| !s.is_empty()));
+        }
+        for seg in raw.split('/') {
+            if seg == ".." {
+                return false;
+            }
+            if !seg.is_empty() && seg != "." {
+                parts.push(seg);
+            }
+        }
+        let effective = parts.join("/");
+        effective.is_empty()
+            || effective == rel_path
+            || rel_path
+                .strip_prefix(&effective)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 fn eval_stop_verify(input: &HookInput) -> GuardOutcome {
     if input.stop_hook_active {
         return GuardOutcome::Allow;
@@ -399,10 +847,16 @@ fn eval_stop_verify(input: &HookInput) -> GuardOutcome {
     let Ok(repo) = GitRepo::discover(&input.cwd) else {
         return GuardOutcome::Allow;
     };
-    let Ok(config) = ShieldConfig::load(&repo.toplevel) else {
-        return GuardOutcome::Allow;
+    let config = match ShieldConfig::load_optional(&repo.toplevel) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return GuardOutcome::Allow,
+        Err(err) => {
+            return GuardOutcome::Deny(format!(
+                "Shield configuration error ({err}); fix .agents/shield.toml before finishing."
+            ));
+        }
     };
-    if config.verify.commands.is_empty() {
+    if config.verify.commands.is_empty() && !config.spec.enabled {
         return GuardOutcome::Allow;
     }
 
@@ -452,7 +906,16 @@ fn check_tree_stamps(repo: &GitRepo, head_tree: &str) -> Option<String> {
         ));
     }
 
-    if let Ok(Some(cfg)) = ShieldConfig::load_optional(&repo.toplevel) {
+    let cfg = match ShieldConfig::load_optional(&repo.toplevel) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return Some(format!(
+                "Shield configuration error ({err}); fix .agents/shield.toml first."
+            ));
+        }
+    };
+
+    if let Some(ref cfg) = cfg {
         if stamp.commands != cfg.verify.commands {
             return Some(format!(
                 "Verify stamp for tree {short_sha} does not match current verify.commands; re-run `ananas-shield verify`."
@@ -469,6 +932,11 @@ fn check_tree_stamps(repo: &GitRepo, head_tree: &str) -> Option<String> {
             return Some(format!(
                 "Verify stamp for tree {short_sha} used base {stamp_base:?} instead of configured {:?}; re-run `ananas-shield verify`.",
                 cfg.verify.base_branch
+            ));
+        }
+        if cfg.spec.enabled && !stamp.spec_enabled {
+            return Some(format!(
+                "Verify stamp for tree {short_sha} predates [spec] enforcement; re-run `ananas-shield verify`."
             ));
         }
     }
@@ -489,6 +957,50 @@ fn check_tree_stamps(repo: &GitRepo, head_tree: &str) -> Option<String> {
             };
             return Some(format!(
                 "Prose review stamp missing or failing for tree {short_sha} ({files}); run a context-free review and record it with `ananas-shield review-stamp`."
+            ));
+        }
+    }
+
+    if stamp.spec_enabled && stamp.non_spec_changed && !stamp.specs.is_empty() {
+        for binding in &stamp.specs {
+            let blob_ok = matches!(
+                repo.regular_tree_blob(head_tree, &binding.path, MAX_SPEC_BYTES),
+                Ok(Some(bytes)) if spec_sha256(&bytes) == binding.sha256
+            );
+            if !blob_ok {
+                return Some(format!(
+                    "Step spec {} in tree {short_sha} no longer matches verified hash; re-run `ananas-shield verify`.",
+                    binding.path
+                ));
+            }
+            let design_ok = matches!(
+                store.read_json::<DesignStamp>(StampKind::Design, &binding.sha256),
+                Ok(Some(design))
+                    if design.schema_version == SCHEMA_VERSION
+                        && design.spec_sha256 == binding.sha256
+                        && design.verdict == "pass"
+            );
+            if !design_ok {
+                return Some(format!(
+                    "Design review stamp missing or failing for {} (sha256: {}); run `ananas-shield design-stamp`.",
+                    binding.path, binding.sha256
+                ));
+            }
+        }
+
+        let spec_review_ok = matches!(
+            store.read_json::<SpecReviewStamp>(StampKind::SpecReview, head_tree),
+            Ok(Some(review))
+                if review.schema_version == SCHEMA_VERSION
+                    && review.tree_sha == head_tree
+                    && review.verdict == "pass"
+                    && review.specs == stamp.specs
+        );
+        if !spec_review_ok {
+            let names: Vec<&str> = stamp.specs.iter().map(|s| s.path.as_str()).collect();
+            return Some(format!(
+                "Spec review stamp missing or failing for tree {short_sha} ({}); review against the spec invariants and record it with `ananas-shield spec-review-stamp`.",
+                names.join(", ")
             ));
         }
     }

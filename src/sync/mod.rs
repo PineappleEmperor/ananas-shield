@@ -93,6 +93,32 @@ pub fn run_sync(repo_root: &Path, check_only: bool) -> Result<SyncReport> {
         )?;
     }
 
+    // .agents/step-spec-template.md
+    if cfg.spec.enabled {
+        let addendum = if cfg.spec.addendum_source.is_some() || cfg.spec.addendum_content.is_some()
+        {
+            Some(load_source_or_content(
+                repo_root,
+                "spec addendum",
+                cfg.spec.addendum_source.as_deref(),
+                cfg.spec.addendum_content.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        plan.insert(
+            PathBuf::from(crate::spec::STEP_SPEC_TEMPLATE_PATH),
+            PlannedAction::Write(crate::spec::render_step_spec_template(addendum.as_deref())),
+        );
+    } else {
+        plan_delete_if_marked(
+            repo_root,
+            PathBuf::from(crate::spec::STEP_SPEC_TEMPLATE_PATH),
+            render::has_markdown_marker,
+            &mut plan,
+        )?;
+    }
+
     // Rules for Claude and Antigravity
     let mut claude_rules_keep = BTreeSet::new();
     let mut antigravity_rules_keep = BTreeSet::new();
